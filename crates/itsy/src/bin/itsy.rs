@@ -1096,6 +1096,33 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                     // action, not a read-only round — don't fire "STOP reading".
                     batch_had_active_bash = true;
                 }
+                // Full overwrites of one file beyond a per-turn limit are churn
+                // (a probe loop), not progress: they must not reset the loop
+                // detectors or count as workspace progress.
+                let overwritten: Vec<String> = if result.get("error").is_some() {
+                    Vec::new()
+                } else if matches!(name.as_str(), "write_file" | "create_file" | "create_and_run") {
+                    args.get("path").and_then(|v| v.as_str()).map(|p| vec![p.to_string()]).unwrap_or_default()
+                } else if name == "bash" {
+                    itsy::tools_impl::dedup::bash_overwrite_targets(&args)
+                } else {
+                    Vec::new()
+                };
+                let churn = state.note_full_rewrites(&overwritten);
+                let is_churn = !churn.is_empty();
+                for (path, n, steer) in &churn {
+                    if *steer {
+                        itsy::telemetry::record_signal(itsy::telemetry::SignalKind::RewriteChurn);
+                        emit_line(
+                            session,
+                            &format!("  \x1b[33m⚠ loop: {path} overwritten {n} times this turn — steering off probe loop\x1b[0m"),
+                        );
+                        deferred_user_msgs.push(json!({
+                            "role": "user",
+                            "content": itsy::runtime::agent_loop::rewrite_churn_message(path, *n),
+                        }));
+                    }
+                }
                 if MUTATING_TOOLS.contains(&name.as_str()) && result.get("error").is_none() {
                     state.had_mutating_call = true;
                     if args
@@ -1106,7 +1133,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                         state.edited_since_last_verify = true;
                     }
                     batch_had_mutating = true;
-                    batch_wrote_workspace = true;
+                    batch_wrote_workspace |= !is_churn;
                     session.mutable.lock().total_mutating_calls += 1;
                     if let Some(p) = args.get("path").and_then(|v| v.as_str()) {
                         state.edited_files.push(p.to_string());
@@ -1118,8 +1145,10 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                     // Reset all bash loop counters and cycle history after any
                     // successful file edit: legitimate edit -> verify -> edit ->
                     // verify workflows must never be tripped by pre-edit checks.
-                    session.mutable.lock().reset_bash_loop_after_mutation();
-                    state.clear_cycle_state_after_file_edit();
+                    if !is_churn {
+                        session.mutable.lock().reset_bash_loop_after_mutation();
+                        state.clear_cycle_state_after_file_edit();
+                    }
                 } else if name == "bash" && is_mutating && result.get("error").is_none() {
                     state.had_mutating_call = true;
                     let mut locked = session.mutable.lock();
@@ -1131,11 +1160,13 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                     // `git apply`) that can form mutating bash cycles.
                     if itsy::tools_impl::dedup::bash_writes_workspace_file(&args) {
                         state.edited_since_last_verify = true;
-                        batch_wrote_workspace = true;
-                        let current_key = itsy::runtime::agent_loop::tool_repeat_key(&name, &args);
-                        locked.reset_other_bash_loop_keys(&current_key);
-                        state.recent_bash_steps.clear();
-                        state.stuck_recoveries_since_edit = 0;
+                        if !is_churn {
+                            batch_wrote_workspace = true;
+                            let current_key = itsy::runtime::agent_loop::tool_repeat_key(&name, &args);
+                            locked.reset_other_bash_loop_keys(&current_key);
+                            state.recent_bash_steps.clear();
+                            state.stuck_recoveries_since_edit = 0;
+                        }
                     }
                 }
 

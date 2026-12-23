@@ -116,6 +116,7 @@ pub enum SignalKind {
     WorkspaceProgressNudge,
     PreCompletionNudge,
     RequirementsCheck,
+    RewriteChurn,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

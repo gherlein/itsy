@@ -265,6 +265,9 @@ pub struct TurnState {
     /// Stuck-cycle recoveries consumed since the last workspace edit (capped
     /// at 3 so an unedited loop still terminates promptly).
     pub stuck_recoveries_since_edit: u32,
+    /// Full overwrites per workspace path this turn (`write_file`,
+    /// `create_file`, `create_and_run`, bash `cat/printf/echo > file`).
+    pub full_rewrite_counts: HashMap<String, u32>,
     /// Total stuck-cycle recoveries consumed across the entire turn (hard cap
     /// of 6 so edit-then-loop spirals still terminate cleanly).
     pub total_stuck_recoveries: u32,
@@ -331,6 +334,7 @@ impl TurnState {
             edited_since_last_verify: false,
             pre_completion_verify_nudges: 0,
             requirements_check_nudges: 0,
+            full_rewrite_counts: HashMap::new(),
             edited_files: Vec::new(),
             improvement_attempts: HashMap::new(),
             per_turn_repeats: HashMap::new(),
@@ -927,6 +931,35 @@ impl TurnState {
         Some(REQUIREMENTS_CHECK_MSG)
     }
 
+    /// Record full overwrites of workspace files and report churn.
+    ///
+    /// A model stuck in a probe loop rewrites the same scratch file again and
+    /// again (`dbg_test.go` with `TestDbg2`, `TestDbg3`, ...). Each write
+    /// differs and prints different output, so the exact-repeat and
+    /// identical-output detectors never match, and because every write counts
+    /// as an edit it used to reset them all. Returns, for each path rewritten
+    /// more than [`REWRITE_CHURN_LIMIT`] times this turn, its count and
+    /// whether to steer now (on the first excess write, then every
+    /// [`REWRITE_CHURN_REMIND`] writes). An empty result means the writes are
+    /// ordinary edits.
+    pub fn note_full_rewrites(&mut self, paths: &[String]) -> Vec<(String, u32, bool)> {
+        let mut churn = Vec::new();
+        for p in paths {
+            let key = normalize_rewrite_path(p);
+            if key.is_empty() {
+                continue;
+            }
+            let n = self.full_rewrite_counts.entry(key.clone()).or_insert(0);
+            *n += 1;
+            if *n > REWRITE_CHURN_LIMIT {
+                let over = *n - REWRITE_CHURN_LIMIT;
+                let steer = over == 1 || over % REWRITE_CHURN_REMIND == 1;
+                churn.push((key, *n, steer));
+            }
+        }
+        churn
+    }
+
     /// Check whether the outer turn loop should stop.
     pub fn should_stop(&self) -> bool {
         self.tool_calls_this_turn >= self.max_tool_calls
@@ -939,6 +972,33 @@ not only the tests. List each explicit requirement it states (exact output forma
 default values, error handling, exit codes, files to create) and, for each one, the command output from this \
 session that shows it is met. For any requirement not yet shown, run the program or command now and compare its \
 actual output with the requirement; fix any mismatch. Then give your final summary.";
+
+/// Full overwrites of one file per turn before further overwrites count as
+/// churn instead of progress.
+pub const REWRITE_CHURN_LIMIT: u32 = 6;
+/// Repeat the churn steer every this many further overwrites.
+pub const REWRITE_CHURN_REMIND: u32 = 10;
+
+/// Steer for a file being rewritten over and over.
+pub fn rewrite_churn_message(path: &str, n: u32) -> String {
+    format!(
+        "[LOOP DETECTED] You have overwritten `{path}` {n} times this turn. Rewriting the same \
+         file over and over is not making progress. Stop probing: re-read the failing test or \
+         requirement, state one hypothesis about the root cause, and make a targeted change to \
+         the code under test. If `{path}` is a scratch or debug file, delete it."
+    )
+}
+
+/// Normalize a written path for churn counting: relative to the working
+/// directory when under it, without a leading `./`.
+fn normalize_rewrite_path(p: &str) -> String {
+    let p = p.trim();
+    let rel = std::env::current_dir()
+        .ok()
+        .and_then(|cwd| std::path::Path::new(p).strip_prefix(&cwd).ok().map(|r| r.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| p.to_string());
+    rel.trim_start_matches("./").to_string()
+}
 
 fn normalize_bash_for_stagnation(cmd: &str) -> String {
     let mut out = String::with_capacity(cmd.len());
@@ -1128,6 +1188,26 @@ mod tests {
         st.current_category = None;
         st.tool_calls_this_turn = 3;
         assert!(st.take_requirements_check("coding", true, true).is_none());
+    }
+
+    #[test]
+    fn rewrite_churn_starts_after_limit_and_reminds_periodically() {
+        let mut st = TurnState::new("fix it".into(), "debugging", None, 250);
+        let path = vec!["./dbg_test.go".to_string()];
+        for _ in 0..REWRITE_CHURN_LIMIT {
+            assert!(st.note_full_rewrites(&path).is_empty(), "first writes are ordinary edits");
+        }
+        let c = st.note_full_rewrites(&path);
+        assert_eq!(c, vec![("dbg_test.go".to_string(), REWRITE_CHURN_LIMIT + 1, true)]);
+        let c = st.note_full_rewrites(&["dbg_test.go".to_string()]);
+        assert!(!c[0].2, "no steer on every write");
+        for _ in 0..(REWRITE_CHURN_REMIND - 2) {
+            st.note_full_rewrites(&path);
+        }
+        let c = st.note_full_rewrites(&path);
+        assert!(c[0].2, "reminds after {REWRITE_CHURN_REMIND} more writes: {c:?}");
+        // Other files are counted separately.
+        assert!(st.note_full_rewrites(&["lru.go".to_string()]).is_empty());
     }
 
     use super::*;
