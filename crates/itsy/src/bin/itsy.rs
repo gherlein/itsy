@@ -15,7 +15,7 @@ use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader as TokioBufReader};
 
-use itsy::runtime::agent_loop::{AgentSession, AgentSessionReadOnly, AgentSessionShared, AgentSessionMutable, GuardAction};
+use itsy::runtime::agent_loop::{AgentSession, AgentSessionReadOnly, AgentSessionShared, AgentSessionMutable, GuardAction, TurnOutcome};
 use itsy::commands::{handle_command, CommandCtx, CommandResult};
 use itsy::config::{check_endpoint, load_config, load_dotenv, Config, Flags};
 use itsy::executor::{execute_tool, ExecCtx};
@@ -254,9 +254,14 @@ fn pop_empty_retry_pair(history: &mut Vec<Value>) -> bool {
 
 /// Execute one user turn: build prompt, loop chatCompletion + tool calls,
 /// run guards / validation / contract hooks, and surface output to stdout or TUI.
+fn set_turn_outcome(session: &AgentSession, outcome: TurnOutcome) {
+    session.mutable.lock().last_turn_outcome = outcome;
+}
+
 async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> {
     // Reset early-stop bookkeeping for a fresh turn.
     session.mutable.lock().early_stop.new_turn();
+    session.mutable.lock().last_turn_outcome = itsy::runtime::agent_loop::TurnOutcome::Completed;
 
     // Bump the turn counter in the fullscreen status line.
     let fs_handle = session.mutable.lock().fullscreen.clone();
@@ -541,6 +546,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
     loop {
         if state.tool_calls_this_turn >= state.max_tool_calls {
             emit_line(session, "\n  \x1b[33m⚠ Reached tool call limit\x1b[0m");
+            set_turn_outcome(session, TurnOutcome::ToolLimit);
             break;
         }
 
@@ -550,6 +556,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
         if itsy::interrupt::pending() > 0 {
             itsy::interrupt::take();
             emit_line(session, "\n  \x1b[33m⚠ Interrupted\x1b[0m");
+            set_turn_outcome(session, TurnOutcome::Interrupted);
             break;
         }
 
@@ -720,6 +727,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
             session.mutable.lock().trace
                 .record_error("chat_completion", "no response from model");
             emit_line(session, "  \x1b[31m✗ No response from model\x1b[0m");
+            set_turn_outcome(session, TurnOutcome::ModelError);
             break;
         };
         record_usage(&data, session, false);
@@ -738,6 +746,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
         state.last_prompt_tokens = if turn_pt > 0 { turn_pt } else { state.last_prompt_tokens };
 
         let Some(msg) = data.pointer("/choices/0/message").cloned() else {
+            set_turn_outcome(session, TurnOutcome::ModelError);
             break;
         };
         let tool_calls = msg
@@ -837,6 +846,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                     session,
                     "\n  \x1b[31m⚠ stuck — repeating response/tool cycle after recovery, ending turn\x1b[0m",
                 );
+                set_turn_outcome(session, TurnOutcome::Stuck);
                 break;
             }
         }
@@ -1704,6 +1714,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                 "content": "(no response from model after multiple retries)",
             }));
             final_reply = Some("(no response from model after multiple retries)".into());
+            set_turn_outcome(session, TurnOutcome::ModelUnresponsive);
             break;
         }
         state.force_disable_thinking = false;
@@ -2090,7 +2101,9 @@ async fn try_auto_commit(session: &AgentSession, cwd: &Path, task: &str, edited:
 
 // ── Non-interactive entrypoint ───────────────────────────────────────────────
 
-async fn run_non_interactive(session: &Arc<AgentSession>, prompt: Option<String>) -> bool {
+/// Run one headless turn. Returns the process exit status: 0 only when the
+/// model finished the task; see [`TurnOutcome::exit_code`] otherwise.
+async fn run_non_interactive(session: &Arc<AgentSession>, prompt: Option<String>) -> i32 {
     let prompt = match prompt {
         Some(p) if !p.is_empty() => p,
         _ => {
@@ -2101,11 +2114,17 @@ async fn run_non_interactive(session: &Arc<AgentSession>, prompt: Option<String>
     };
     if prompt.is_empty() {
         eprintln!("No prompt provided.");
-        return false;
+        return 1;
     }
     let _ = handle_turn(&prompt, session).await;
     persist_session_after_turn(session, false);
-    true
+    let outcome = session.mutable.lock().last_turn_outcome;
+    if outcome == TurnOutcome::Completed {
+        return 0;
+    }
+    let code = if itsy::settings::get().strict_exit { outcome.exit_code() } else { 0 };
+    eprintln!("itsy: turn ended early: {} (exit {code})", outcome.describe());
+    code
 }
 
 // std::io::Read import for read_to_string above.
@@ -2400,6 +2419,7 @@ fn build_session(
             snapshot_manager: Arc::new(itsy::session::snapshot::SnapshotManager::new(cwd.clone())),
             turn_contexts: std::collections::HashMap::new(),
             cached_system_prompt: None,
+            last_turn_outcome: itsy::runtime::agent_loop::TurnOutcome::default(),
         }),
     }
 }
@@ -3940,12 +3960,12 @@ async fn main() -> Result<()> {
     let positional = if positional.trim().is_empty() { None } else { Some(positional) };
     let prompt = cli.prompt.or(positional);
     if non_interactive {
-        let ok = run_non_interactive(&session, prompt).await;
+        let code = run_non_interactive(&session, prompt).await;
         itsy::interrupt::trigger();
         mcp_bridge.kill();
         drop(_stdio_guard);
-        if !ok {
-            std::process::exit(1);
+        if code != 0 {
+            std::process::exit(code);
         }
         return Ok(());
     }

@@ -165,6 +165,13 @@ pub struct Settings {
 
     // ── updates ──────────────────────────────────────────────────
     pub check_updates: bool,
+
+    // ── headless ─────────────────────────────────────────────────
+    /// Headless (`-p`) runs exit non-zero when the turn ends before the model
+    /// finishes (tool-call limit, loop guards, model/API errors). Set false
+    /// for harnesses that treat any non-zero agent exit as an infrastructure
+    /// error rather than a scored failure (e.g. Harbor).
+    pub strict_exit: bool,
 }
 
 impl Settings {
@@ -253,6 +260,7 @@ impl Settings {
             plugin_timeout_secs: 30,
             plugins_allow_project: false,
             check_updates: true,
+            strict_exit: true,
         }
     }
 
@@ -459,6 +467,7 @@ impl Settings {
 
             // updates
             "updates.check" | "check_updates" => self.check_updates = parse_bool(value)?,
+            "headless.strict_exit" | "strict_exit" => self.strict_exit = parse_bool(value)?,
 
             unknown => return Err(format!("unknown setting `{unknown}`")),
         }
