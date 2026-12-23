@@ -262,6 +262,12 @@ pub(crate) fn strip_heredoc_bodies(cmd: &str) -> String {
 /// Extract all output redirection targets (`>` / `>>`) from a single shell
 /// segment, ignoring `>` inside quoted strings and `>&N` fd duplications.
 fn extract_output_redirect_targets(segment: &str) -> Vec<String> {
+    extract_redirect_targets(segment, false)
+}
+
+/// Like [`extract_output_redirect_targets`]; with `overwrite_only`, `>>`
+/// (append) targets are skipped.
+fn extract_redirect_targets(segment: &str, overwrite_only: bool) -> Vec<String> {
     let mut targets = Vec::new();
     let bytes = segment.as_bytes();
     let mut i = 0usize;
@@ -299,7 +305,8 @@ fn extract_output_redirect_targets(segment: &str) -> Vec<String> {
         }
         if b == b'>' {
             let mut j = i + 1;
-            if j < bytes.len() && bytes[j] == b'>' {
+            let is_append = j < bytes.len() && bytes[j] == b'>';
+            if is_append {
                 j += 1;
             }
             if j < bytes.len() && bytes[j] == b'&' {
@@ -318,7 +325,7 @@ fn extract_output_redirect_targets(segment: &str) -> Vec<String> {
             }
             if j > start {
                 let tok = segment[start..j].trim_matches(|c| c == '"' || c == '\'');
-                if !tok.is_empty() {
+                if !tok.is_empty() && !(overwrite_only && is_append) {
                     targets.push(tok.to_string());
                 }
             }
@@ -487,6 +494,36 @@ pub fn bash_writes_workspace_file(args: &Value) -> bool {
     false
 }
 
+/// Workspace files a bash command overwrites wholesale through `cat`,
+/// `printf` or `echo` redirection (`> file`, including heredocs), excluding
+/// appends (`>>`), `/dev/null` and temp paths. Used to spot a model rewriting
+/// the same file over and over, which is churn, not progress.
+pub fn bash_overwrite_targets(args: &Value) -> Vec<String> {
+    let Some(cmd) = args.get("command").and_then(|v| v.as_str()) else {
+        return Vec::new();
+    };
+    let cleaned = strip_heredoc_bodies(cmd)
+        .replace("2>&1", " ")
+        .replace("1>&2", " ")
+        .replace(">&2", " ")
+        .replace("2>/dev/null", " ")
+        .replace("2> /dev/null", " ");
+    let mut out = Vec::new();
+    for segment in cleaned.split(['|', ';', '&', '\n']) {
+        let trimmed = segment.trim();
+        let head = trimmed.split_whitespace().next().unwrap_or("");
+        if !matches!(head, "cat" | "printf" | "echo") {
+            continue;
+        }
+        for t in extract_redirect_targets(trimmed, true) {
+            if t != "/dev/null" && !is_tmp_path(&t) && !out.contains(&t) {
+                out.push(t);
+            }
+        }
+    }
+    out
+}
+
 fn sorted_keys_json(v: &Value) -> String {
     match v {
         Value::Object(map) => {
@@ -510,6 +547,18 @@ fn sorted_keys_json(v: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bash_overwrite_targets_finds_heredoc_and_redirect_overwrites_only() {
+        let a = json!({"command": "cd /work && cat > dbg_test.go <<'EOF'\npackage x > y\nEOF\ngo test ./..."});
+        assert_eq!(bash_overwrite_targets(&a), vec!["dbg_test.go".to_string()]);
+        let a = json!({"command": "printf 'x' > out.txt && echo hi >> log.txt"});
+        assert_eq!(bash_overwrite_targets(&a), vec!["out.txt".to_string()]);
+        let a = json!({"command": "go test ./... > /dev/null 2>&1; cat > /tmp/scratch.go <<'EOF'\nx\nEOF"});
+        assert!(bash_overwrite_targets(&a).is_empty());
+        let a = json!({"command": "cargo test 2>&1 | tail -5"});
+        assert!(bash_overwrite_targets(&a).is_empty());
+    }
+
     use super::*;
     use serde_json::json;
 

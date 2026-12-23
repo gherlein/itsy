@@ -115,6 +115,7 @@ pub enum SignalKind {
     BashStagnation,
     WorkspaceProgressNudge,
     PreCompletionNudge,
+    RewriteChurn,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
