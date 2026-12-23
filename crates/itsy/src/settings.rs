@@ -15,6 +15,7 @@
 //! resolve *before* we can read the config file, so the chicken-and-egg
 //! forces us to keep it as an env var. Everything else is config + CLI.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
@@ -81,6 +82,14 @@ pub struct Settings {
     pub temperature: Option<f64>,
     /// Optional RNG seed forwarded in OpenAI-compatible chat requests.
     pub seed: Option<u64>,
+    /// Explicit override of whether the active model emits hidden reasoning
+    /// ("thinks"), from `--set model.thinks=true|false|auto`. `None` = detect.
+    pub model_thinks: Option<bool>,
+    /// Runtime-detected thinking capability, keyed by normalized model name
+    /// (see [`normalize_model_key`]). Filled from Ollama `/api/show`
+    /// `capabilities` at startup and learned from responses that carry
+    /// reasoning content. Never persisted.
+    pub detected_thinking: HashMap<String, bool>,
 
     // ── context ──────────────────────────────────────────────────
     /// Detected context window (auto-detected from /props, fallback to configured).
@@ -196,6 +205,8 @@ impl Settings {
             thinking_budget: 0,
             temperature: None,
             seed: None,
+            model_thinks: None,
+            detected_thinking: HashMap::new(),
 
             // ── context ──────────────────────────────────────────────
             detected_window: 0,
@@ -365,6 +376,14 @@ impl Settings {
                 } else {
                     self.seed = Some(parse_u64(&v)?);
                 }
+            }
+            "model.thinks" | "model_thinks" => {
+                let v = value.trim().to_ascii_lowercase();
+                self.model_thinks = if v.is_empty() || v == "auto" || v == "none" {
+                    None
+                } else {
+                    Some(parse_bool(&v)?)
+                };
             }
             "context.detected_window" | "detected_window" => {
                 self.detected_window = parse_u32(value)?;
@@ -547,6 +566,29 @@ impl Settings {
 
         cfg.updates.check = self.check_updates;
     }
+}
+
+/// Normalize a model name for [`Settings::detected_thinking`] lookups:
+/// lowercase, trimmed, without Ollama's implicit `:latest` tag.
+pub fn normalize_model_key(name: &str) -> String {
+    let lower = name.trim().to_ascii_lowercase();
+    lower.strip_suffix(":latest").unwrap_or(&lower).to_string()
+}
+
+/// Record a detected thinking capability for `model_name`. A detection never
+/// overrides an earlier one for the same model (first evidence wins), so a
+/// startup probe is not flipped by a later heuristic.
+pub fn record_detected_thinking(model_name: &str, thinks: bool) -> bool {
+    let key = normalize_model_key(model_name);
+    if key.is_empty() {
+        return false;
+    }
+    let mut guard = slot().write();
+    if guard.detected_thinking.contains_key(&key) {
+        return false;
+    }
+    guard.detected_thinking.insert(key, thinks);
+    true
 }
 
 /// Install the merged settings. Call exactly once at startup, before any
