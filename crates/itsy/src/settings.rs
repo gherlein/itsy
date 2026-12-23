@@ -108,6 +108,7 @@ pub struct Settings {
     pub error_diagnosis: bool,
     pub validate_edits: bool,
     pub context_retrieval: bool,
+    pub completion_check: bool,
 
     // ── tui ──────────────────────────────────────────────────────
     pub auto_approve: bool,
@@ -222,6 +223,7 @@ impl Settings {
             error_diagnosis: false,
             validate_edits: false,
             context_retrieval: true,
+            completion_check: true,
 
             auto_approve: false,
             tui_classic: false,
@@ -298,6 +300,7 @@ impl Settings {
         s.error_diagnosis = cfg.features.error_diagnosis;
         s.validate_edits = cfg.features.validate_edits;
         s.context_retrieval = cfg.features.context_retrieval;
+        s.completion_check = cfg.features.completion_check;
         s
     }
 }
@@ -409,6 +412,9 @@ impl Settings {
             "features.error_diagnosis" => self.error_diagnosis = parse_bool(value)?,
             "features.validate_edits" => self.validate_edits = parse_bool(value)?,
             "features.context_retrieval" => self.context_retrieval = parse_bool(value)?,
+            "features.completion_check" | "completion_check" => {
+                self.completion_check = parse_bool(value)?
+            }
 
             // tui
             "tui.auto_approve" | "auto_approve" => self.auto_approve = parse_bool(value)?,
@@ -520,6 +526,7 @@ impl Settings {
         cfg.features.error_diagnosis = self.error_diagnosis;
         cfg.features.validate_edits = self.validate_edits;
         cfg.features.context_retrieval = self.context_retrieval;
+        cfg.features.completion_check = self.completion_check;
 
         cfg.limits.max_tool_calls_per_turn = self.max_tool_calls_per_turn;
         cfg.limits.max_output_tokens = self.max_output_tokens;

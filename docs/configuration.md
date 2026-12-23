@@ -42,6 +42,12 @@ auto_approve = false
 theme = "adaptive"
 classic = false
 
+[features]
+# Before finishing a task that changed files, ask the model once to check each
+# explicit requirement of the request against real output, not only the tests
+# (default: true; or pass `--set features.completion_check=false`).
+completion_check = true
+
 [git]
 auto_commit = false
 

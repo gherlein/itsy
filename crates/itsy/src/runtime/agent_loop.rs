@@ -275,6 +275,8 @@ pub struct TurnState {
     pub edited_since_last_verify: bool,
     /// Number of pre-completion verification nudges injected this turn (max 1).
     pub pre_completion_verify_nudges: u8,
+    /// Number of requirement-check nudges injected this turn (max 1).
+    pub requirements_check_nudges: u8,
 
     // ── tracking ────────────────────────────────────────────────
     pub edited_files: Vec<String>,
@@ -328,6 +330,7 @@ impl TurnState {
             empty_retry_injected: false,
             edited_since_last_verify: false,
             pre_completion_verify_nudges: 0,
+            requirements_check_nudges: 0,
             edited_files: Vec::new(),
             improvement_attempts: HashMap::new(),
             per_turn_repeats: HashMap::new(),
@@ -903,11 +906,39 @@ impl TurnState {
         })
     }
 
+    /// Once per turn, when the model is about to finish an action task that
+    /// changed files, return a steer asking it to check its work against each
+    /// explicit requirement of the request. Tests in the workspace rarely
+    /// cover every stated requirement (output format, counts, defaults, exit
+    /// codes), so "the tests pass" is not evidence the task is done. The model
+    /// does the checking; itsy never runs project code itself.
+    pub fn take_requirements_check(&mut self, task_type: &str, has_final_text: bool, enabled: bool) -> Option<&'static str> {
+        if !enabled
+            || !has_final_text
+            || !self.had_mutating_call
+            || self.requirements_check_nudges > 0
+            || self.tool_calls_this_turn >= self.max_tool_calls
+            || self.current_category.as_deref() == Some("respond")
+            || !matches!(task_type, "coding" | "editing" | "backend" | "debugging" | "multi_step")
+        {
+            return None;
+        }
+        self.requirements_check_nudges += 1;
+        Some(REQUIREMENTS_CHECK_MSG)
+    }
+
     /// Check whether the outer turn loop should stop.
     pub fn should_stop(&self) -> bool {
         self.tool_calls_this_turn >= self.max_tool_calls
     }
 }
+
+/// Steer injected by [`TurnState::take_requirements_check`].
+pub const REQUIREMENTS_CHECK_MSG: &str = "[SYSTEM] Before you finish, check your work against the original request, \
+not only the tests. List each explicit requirement it states (exact output format, number of items or digits, \
+default values, error handling, exit codes, files to create) and, for each one, the command output from this \
+session that shows it is met. For any requirement not yet shown, run the program or command now and compare its \
+actual output with the requirement; fix any mismatch. Then give your final summary.";
 
 fn normalize_bash_for_stagnation(cmd: &str) -> String {
     let mut out = String::with_capacity(cmd.len());
@@ -1075,6 +1106,30 @@ pub fn looks_like_unfinished_intent(content: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn requirements_check_fires_once_for_action_tasks_that_changed_files() {
+        let mut st = TurnState::new("write a cli".into(), "coding", None, 250);
+        assert!(st.take_requirements_check("coding", true, true).is_none(), "no edits yet");
+        st.had_mutating_call = true;
+        assert!(st.take_requirements_check("coding", true, false).is_none(), "disabled");
+        assert!(st.take_requirements_check("explanation", true, true).is_none(), "not an action task");
+        assert!(st.take_requirements_check("coding", false, true).is_none(), "no final text");
+        let msg = st.take_requirements_check("coding", true, true).expect("fires");
+        assert!(msg.contains("explicit requirement"));
+        assert!(st.take_requirements_check("coding", true, true).is_none(), "only once per turn");
+    }
+
+    #[test]
+    fn requirements_check_skips_respond_and_exhausted_turns() {
+        let mut st = TurnState::new("hi".into(), "coding", None, 3);
+        st.had_mutating_call = true;
+        st.current_category = Some("respond".into());
+        assert!(st.take_requirements_check("coding", true, true).is_none());
+        st.current_category = None;
+        st.tool_calls_this_turn = 3;
+        assert!(st.take_requirements_check("coding", true, true).is_none());
+    }
+
     use super::*;
 
     fn fresh_mutable(cwd: &std::path::Path) -> AgentSessionMutable {

@@ -523,6 +523,7 @@ pub fn run() -> Result<ConfigFile> {
         error_diagnosis,
         validate_edits,
         context_retrieval,
+        completion_check: true,
     };
 
     let web_browse = ask_bool("Enable web_search / web_fetch tools?", true);
