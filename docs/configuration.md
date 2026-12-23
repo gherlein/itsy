@@ -91,6 +91,21 @@ Most settings live in `~/.config/itsy/config.toml` and `Ctrl+,` (`/config`). Any
 | `--set <key=value>` | Override any nested setting for a single run (repeatable, e.g. `--set detected_window=32768`) |
 | `itsy record [list\|inspect]` | Record, list, or inspect redacted session reports for GitHub bug reports |
 
+## Exit status of non-interactive runs
+
+A `-p` run exits `0` only when the model finished the task. When the turn ends early, `itsy` prints the reason to stderr and exits with:
+
+| Exit | Meaning |
+| --- | --- |
+| `0` | Completed |
+| `1` | Startup or usage error (bad flags, no prompt) |
+| `2` | Tool-call limit (`limits.max_tool_calls_per_turn`) reached first |
+| `3` | Ended by loop guards: the model kept repeating itself |
+| `4` | No usable model response: API error (such as a rejected key), network failure, or repeated empty responses |
+| `130` | Interrupted |
+
+Harnesses that treat any non-zero agent exit as an infrastructure error (for example Harbor) can keep the old always-`0` behaviour with `--set strict_exit=false`; the reason is still printed.
+
 ## Auto-updates
 
 When `[updates].check = true` (default), `itsy` checks GitHub Releases asynchronously when the fullscreen TUI launches. If a newer release exists, a badge appears in the top header bar (`↑ vX.Y.Z (Ctrl+U)`). Press `Ctrl+U` on an empty prompt (or run `/update install` or `itsy --update`) to verify SHA-256, smoke-test `--version`, and swap the binary atomically.

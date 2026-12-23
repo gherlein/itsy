@@ -73,6 +73,55 @@ pub struct AgentSessionMutable {
     /// creating project files mid-turn (e.g. `setup.py`, `tests/`) never
     /// mutates `messages[0]` and busts local KV prefix caches.
     pub cached_system_prompt: Option<String>,
+    /// How the most recent agent turn ended; read by headless (`-p`) mode to
+    /// pick its exit status.
+    pub last_turn_outcome: TurnOutcome,
+}
+
+/// How an agent turn ended. Anything but `Completed` means the agent stopped
+/// before the model declared the task done, so headless runs must not report
+/// success.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TurnOutcome {
+    /// The model gave its final answer.
+    #[default]
+    Completed,
+    /// `max_tool_calls_per_turn` was reached.
+    ToolLimit,
+    /// The loop guards ended the turn: the model kept repeating itself.
+    Stuck,
+    /// The model kept returning empty responses.
+    ModelUnresponsive,
+    /// No usable response: API/HTTP error (e.g. a rejected key), network
+    /// failure, or a malformed response.
+    ModelError,
+    /// The user interrupted the turn.
+    Interrupted,
+}
+
+impl TurnOutcome {
+    /// Process exit status for headless (`-p`) runs. 1 stays reserved for
+    /// startup/usage errors.
+    pub fn exit_code(self) -> i32 {
+        match self {
+            TurnOutcome::Completed => 0,
+            TurnOutcome::ToolLimit => 2,
+            TurnOutcome::Stuck => 3,
+            TurnOutcome::ModelUnresponsive | TurnOutcome::ModelError => 4,
+            TurnOutcome::Interrupted => 130,
+        }
+    }
+
+    pub fn describe(self) -> &'static str {
+        match self {
+            TurnOutcome::Completed => "completed",
+            TurnOutcome::ToolLimit => "tool-call limit reached before the task was finished",
+            TurnOutcome::Stuck => "ended by loop guards: the model kept repeating itself",
+            TurnOutcome::ModelUnresponsive => "the model kept returning empty responses",
+            TurnOutcome::ModelError => "no usable response from the model (API or network error)",
+            TurnOutcome::Interrupted => "interrupted",
+        }
+    }
 }
 
 impl AgentSessionMutable {
@@ -1210,6 +1259,16 @@ mod tests {
         assert!(st.note_full_rewrites(&["lru.go".to_string()]).is_empty());
     }
 
+    #[test]
+    fn turn_outcome_exit_codes_only_succeed_on_completion() {
+        assert_eq!(TurnOutcome::Completed.exit_code(), 0);
+        for o in [TurnOutcome::ToolLimit, TurnOutcome::Stuck, TurnOutcome::ModelUnresponsive,
+                  TurnOutcome::ModelError, TurnOutcome::Interrupted] {
+            assert_ne!(o.exit_code(), 0, "{o:?} must not report success");
+            assert_ne!(o.exit_code(), 1, "1 is reserved for usage errors");
+        }
+    }
+
     use super::*;
 
     fn fresh_mutable(cwd: &std::path::Path) -> AgentSessionMutable {
@@ -1224,6 +1283,7 @@ mod tests {
             tool_repeat_counts: HashMap::new(),
             mutated_paths: HashSet::new(),
             bash_loop_keys: HashSet::new(),
+            last_turn_outcome: TurnOutcome::default(),
             readonly_turn_count: 0,
             total_mutating_calls: 0,
             snapshot_manager: Arc::new(SnapshotManager::new(cwd.to_path_buf())),
