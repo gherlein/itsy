@@ -153,6 +153,12 @@ pub struct FeaturesConfig {
     /// user messages.
     #[serde(default = "default_true")]
     pub context_retrieval: bool,
+    /// Before accepting a final answer on a task that changed files, ask the
+    /// model once to check its work against each explicit requirement of the
+    /// request (not only the tests). One extra turn in the same conversation,
+    /// so the KV-cache prefix is kept.
+    #[serde(default = "default_true")]
+    pub completion_check: bool,
 }
 
 fn default_bootstrap_max() -> usize {
@@ -173,6 +179,7 @@ impl Default for FeaturesConfig {
             error_diagnosis: false,
             validate_edits: false,
             context_retrieval: true,
+            completion_check: true,
         }
     }
 }

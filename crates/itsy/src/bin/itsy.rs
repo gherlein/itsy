@@ -1540,9 +1540,14 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                 {
                     state.improvement_attempts.insert("__bash".into(), 0);
                     let cmd_str = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
-                    if verification_targets
-                        .as_ref()
-                        .is_some_and(|vt| vt.matches_command(cmd_str))
+                    let tested_something = !result
+                        .get("result")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(itsy::verification::output_shows_no_tests_ran);
+                    if tested_something
+                        && verification_targets
+                            .as_ref()
+                            .is_some_and(|vt| vt.matches_command(cmd_str))
                     {
                         state.edited_since_last_verify = false;
                     }
@@ -1856,6 +1861,29 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                     "[SYSTEM] You modified workspace files without running the project verification command ({cmds}) after your latest edit. Run it now to verify everything passes before declaring the task complete."
                 ),
             }));
+            continue;
+        }
+
+        // Requirement check: once per turn, before accepting the final answer
+        // on an action task that changed files, ask the model to check each
+        // explicit requirement of the request against real output, since the
+        // workspace's tests rarely cover all of them.
+        let completion_check = itsy::settings::get().completion_check;
+        if let Some(steer) =
+            state.take_requirements_check(task_type, content_opt.is_some(), completion_check)
+        {
+            itsy::telemetry::record_signal(itsy::telemetry::SignalKind::RequirementsCheck);
+            emit_line(
+                session,
+                "  \x1b[33m⚠ completion check: confirming each stated requirement before finishing\x1b[0m",
+            );
+            let mut locked = session.mutable.lock();
+            if let Some(ref content) = content_opt {
+                locked
+                    .history
+                    .push(json!({"role": "assistant", "content": content}));
+            }
+            locked.history.push(json!({"role": "user", "content": steer}));
             continue;
         }
 

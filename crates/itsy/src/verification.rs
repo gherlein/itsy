@@ -1,7 +1,8 @@
 //! Project-native verification target discovery.
 //!
-//! The agent should prefer the repository's own tests / verifier scripts over
-//! ad-hoc spot checks when certifying success. This module discovers a small,
+//! The agent should run the repository's own tests / verifier scripts when
+//! certifying success, alongside checking the task's stated requirements
+//! directly (tests rarely cover all of them). This module discovers a small,
 //! high-confidence set of verification assets and commands from the working
 //! tree.
 
@@ -66,10 +67,48 @@ impl VerificationTargets {
             ));
         }
         Some(format!(
-            "Project-native verification detected — {}. Prefer these over ad-hoc spot checks before declaring the task complete.",
+            "Project-native verification detected — {}. Run these before declaring the task complete, \
+             and also run the program or command the task describes and compare its actual output \
+             with every explicit requirement (exact format, counts, defaults, error handling, exit codes): \
+             passing tests alone do not prove a requirement the tests do not check.",
             parts.join("; ")
         ))
     }
+}
+
+/// True when a verification command's output positively shows that no test
+/// ran: Go packages reporting only `[no test files]` / `[no tests to run]`,
+/// cargo reporting `running 0 tests` for every target, or pytest collecting
+/// nothing. Such a run proves nothing, so it must not count as verification.
+/// Returns false when the output is unrecognised (never blocks on doubt).
+pub fn output_shows_no_tests_ran(output: &str) -> bool {
+    let mut go_pkgs = 0usize;
+    let mut go_empty = 0usize;
+    let mut cargo_targets = 0usize;
+    let mut cargo_empty = 0usize;
+    for line in output.lines() {
+        let l = line.trim();
+        if l.contains("[no test files]") || l.contains("[no tests to run]") {
+            go_pkgs += 1;
+            go_empty += 1;
+        } else if l.starts_with("ok ") || l.starts_with("ok\t") || l.starts_with("FAIL\t") || l.starts_with("--- ") {
+            go_pkgs += 1;
+        }
+        if let Some(rest) = l.strip_prefix("running ") {
+            if let Some(n) = rest.strip_suffix(" tests").or_else(|| rest.strip_suffix(" test")) {
+                if let Ok(n) = n.trim().parse::<u32>() {
+                    cargo_targets += 1;
+                    if n == 0 {
+                        cargo_empty += 1;
+                    }
+                }
+            }
+        }
+        if l.contains("collected 0 items") || l.starts_with("no tests ran") {
+            return true;
+        }
+    }
+    (go_pkgs > 0 && go_pkgs == go_empty) || (cargo_targets > 0 && cargo_targets == cargo_empty)
 }
 
 pub fn discover(cwd: &Path) -> VerificationTargets {
@@ -431,6 +470,31 @@ mod tests {
         let block = discover(root).prompt_block().unwrap();
         assert!(block.contains("verification assets"));
         assert!(block.contains("preferred commands"));
+    }
+
+    #[test]
+    fn prompt_block_asks_for_requirement_checks_not_only_tests() {
+        let dir = tmp_dir();
+        fs::write(dir.path().join("go.mod"), "module x\n").unwrap();
+        let block = discover(dir.path()).prompt_block().unwrap();
+        assert!(block.contains("go test ./..."));
+        assert!(block.contains("explicit requirement"));
+        assert!(!block.contains("ad-hoc"), "must not discourage running the program: {block}");
+    }
+
+    #[test]
+    fn detects_test_runs_that_tested_nothing() {
+        assert!(output_shows_no_tests_ran("?   \tpi\t[no test files]"));
+        assert!(output_shows_no_tests_ran("ok  \tx\t0.01s [no tests to run]"));
+        assert!(output_shows_no_tests_ran("running 0 tests\n\ntest result: ok. 0 passed;"));
+        assert!(output_shows_no_tests_ran("collected 0 items"));
+        // Something ran somewhere: verified.
+        assert!(!output_shows_no_tests_ran("?   \ta\t[no test files]\nok  \tb\t0.2s"));
+        assert!(!output_shows_no_tests_ran("running 0 tests\nrunning 3 tests\ntest result: ok. 3 passed"));
+        assert!(!output_shows_no_tests_ran("ok  \tx\t0.01s"));
+        // Unrecognised or truncated output never blocks.
+        assert!(!output_shows_no_tests_ran(""));
+        assert!(!output_shows_no_tests_ran("PASS"));
     }
 
     /// Empty directory → no commands, no assets, no prompt block.
