@@ -3884,6 +3884,34 @@ async fn main() -> Result<()> {
         s.provider = config.model.provider.clone();
     });
 
+    // Ask Ollama whether the model thinks (`/api/show` capabilities), so a
+    // thinking model whose name the family pattern does not know still gets
+    // reasoning controls and a working "disable thinking" retry. Independent
+    // of the context probe above, which is skipped when the window is pinned.
+    let targets_ollama = itsy::providers_detect::is_ollama_url(&config.model.base_url)
+        || config.model.provider.eq_ignore_ascii_case("ollama");
+    if targets_ollama && itsy::settings::get().model_thinks.is_none() && !needs_tui_setup {
+        let base = config.model.base_url.clone();
+        let model = config.model.name.clone();
+        let key = config.model.api_key.clone();
+        let probe = async move {
+            if let Some(thinks) =
+                itsy::providers_detect::probe_ollama_thinking(&base, &model, key.as_deref()).await
+            {
+                itsy::settings::record_detected_thinking(&model, thinks);
+                itsy::runtime::logger::debug(
+                    "model",
+                    &format!("ollama /api/show: {model} thinking capability = {thinks}"),
+                );
+            }
+        };
+        if wants_fullscreen {
+            tokio::spawn(probe);
+        } else {
+            probe.await;
+        }
+    }
+
     // Native code graph indexes regardless of whether the npm MCP bridge is
     // installed. The MCP bridge is attempted as a bonus; its failure is
     // expected and not treated as an error.

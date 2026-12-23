@@ -45,19 +45,46 @@ pub fn thinking_budget(task_type: &str, message_len: usize) -> u32 {
     base + bonus
 }
 
-// Reasoning-model detector. Matches at start-of-string or after `/`, `-`, `_`
-// so we catch `openrouter/anthropic/claude-3-7-sonnet`, `qwen3-coder`, etc.,
-// without false-matching e.g. `gpt-4o3-something`.
+// Reasoning-model name fallback. Matches at start-of-string or after `/`, `-`,
+// `_` so we catch `openrouter/anthropic/claude-3-7-sonnet`, `qwen3-coder`, etc.,
+// without false-matching e.g. `gpt-4o3-something`. Family generations are
+// matched as ranges (`qwen3`..`qwen9`, `claude-4`.., `claude-sonnet-4`..) so a
+// new release of a thinking family is not silently treated as a plain model.
+// Prefer server-reported capabilities (see [`is_reasoning_model`]); names are
+// only the fallback for servers that report none.
 static REASONING_MODEL_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
-        r"(?i)(^|[/\-_])(o1|o3|o4|qwen3|qwq|mimo|deepseek-r|deepseek-v3-reason|claude-3-7|claude-4)",
+        r"(?i)(^|[/\-_])(o1|o3|o4|qwen[3-9]|qwq|mimo|deepseek-r|deepseek-v3-reason|claude-3-7|claude-[4-9]|claude-(opus|sonnet|haiku)-[4-9])",
     )
     .expect("reasoning model regex compiles")
 });
 
-/// Returns true if `model_name` is a known reasoning / thinking model family.
-pub fn is_reasoning_model(model_name: &str) -> bool {
+/// Name-only check, ignoring runtime detection and overrides.
+pub fn name_suggests_reasoning(model_name: &str) -> bool {
     REASONING_MODEL_RE.is_match(&model_name.to_ascii_lowercase())
+}
+
+/// Returns true if `model_name` emits hidden reasoning ("thinks").
+///
+/// Order of precedence:
+/// 1. `--set model.thinks=true|false` for the active model.
+/// 2. Runtime detection for this model: Ollama `/api/show` capabilities at
+///    startup, or reasoning content seen in an earlier response.
+/// 3. The model-family name pattern.
+pub fn is_reasoning_model(model_name: &str) -> bool {
+    {
+        let s = crate::settings::get();
+        let key = crate::settings::normalize_model_key(model_name);
+        if let Some(over) = s.model_thinks {
+            if !key.is_empty() && key == crate::settings::normalize_model_key(&s.model_name) {
+                return over;
+            }
+        }
+        if let Some(&detected) = s.detected_thinking.get(&key) {
+            return detected;
+        }
+    }
+    name_suggests_reasoning(model_name)
 }
 
 /// Mutate the request body to add provider-gated reasoning fields.
@@ -123,7 +150,7 @@ pub fn apply_thinking_budget_for_provider(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let is_reasoning_model = REASONING_MODEL_RE.is_match(&model_name);
+    let is_reasoning_model = is_reasoning_model(&model_name);
 
     let body_obj = match body.as_object_mut() {
         Some(o) => o,
@@ -297,6 +324,55 @@ mod tests {
         assert_eq!(mk(501), "medium");
         assert_eq!(mk(3000), "medium");
         assert_eq!(mk(3001), "high");
+    }
+
+    #[test]
+    fn name_pattern_covers_newer_family_generations() {
+        for m in ["qwen3-coder", "qwen4-code:latest", "qwen4:35b-a3b", "claude-4-opus",
+                  "claude-sonnet-5-5", "anthropic/claude-opus-5-5", "claude-haiku-4-5"] {
+            assert!(name_suggests_reasoning(m), "{m} should be a reasoning model by name");
+        }
+        for m in ["qwen2.5-coder", "llama3.1", "gpt-4o", "claude-3-5-sonnet", "gpt-4o3-x"] {
+            assert!(!name_suggests_reasoning(m), "{m} should not match by name");
+        }
+    }
+
+    #[test]
+    fn detection_and_override_take_precedence_over_name() {
+        let _lock = crate::paths::env_lock();
+        let prev = crate::settings::snapshot();
+
+        // Unknown name, no detection: plain model.
+        assert!(!is_reasoning_model("zz-unknown-family:7b"));
+        // Server-detected capability wins over the name.
+        crate::settings::record_detected_thinking("zz-unknown-family:latest", true);
+        assert!(is_reasoning_model("zz-unknown-family"), "detection keyed by normalized name");
+        // First detection sticks.
+        assert!(!crate::settings::record_detected_thinking("zz-unknown-family", false));
+        assert!(is_reasoning_model("zz-unknown-family"));
+        // A detected `false` beats a matching name.
+        crate::settings::record_detected_thinking("qwen4-plain", false);
+        assert!(!is_reasoning_model("qwen4-plain"));
+        // The --set override applies to the active model only, and beats detection.
+        crate::settings::update(|s| {
+            s.model_name = "zz-unknown-family".into();
+            s.model_thinks = Some(false);
+        });
+        assert!(!is_reasoning_model("zz-unknown-family"));
+        assert!(is_reasoning_model("qwen3-other"), "override must not leak to other models");
+
+        crate::settings::init(prev);
+    }
+
+    #[test]
+    fn detected_thinking_model_on_ollama_can_actually_disable_thinking() {
+        let _lock = crate::paths::env_lock();
+        let prev = crate::settings::snapshot();
+        crate::settings::record_detected_thinking("zz-ollama-thinker", true);
+        let mut body = json!({ "model": "zz-ollama-thinker" });
+        apply_thinking_budget_for_provider(&mut body, "http://helios:11434/v1", "custom", 1024, true);
+        assert_eq!(body["reasoning_effort"], "none", "disable must reach the server: {body}");
+        crate::settings::init(prev);
     }
 
     #[test]

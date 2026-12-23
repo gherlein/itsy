@@ -555,6 +555,44 @@ async fn probe_ollama_show_num_ctx(
     parse_ollama_num_ctx(params)
 }
 
+/// Ask Ollama whether `model_name` emits hidden reasoning ("thinks").
+///
+/// Ollama's `/api/show` lists a model's `capabilities` (`"completion"`,
+/// `"tools"`, `"thinking"`, ...). Returns `Some(true|false)` when the server
+/// reports capabilities, `None` when it does not (older Ollama, not Ollama,
+/// unreachable). Independent of context-window probing, so it still runs when
+/// the window is pinned with `--set detected_window=...`.
+pub async fn probe_ollama_thinking(
+    base_url: &str,
+    model_name: &str,
+    api_key: Option<&str>,
+) -> Option<bool> {
+    if model_name.trim().is_empty() {
+        return None;
+    }
+    let client = short_client(2_500)?;
+    let root = server_root(base_url);
+    let resp = client
+        .post(format!("{root}/api/show"))
+        .headers(auth_headers(api_key))
+        .json(&serde_json::json!({ "name": model_name }))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let data: Value = resp.json().await.ok()?;
+    parse_ollama_thinking_capability(&data)
+}
+
+/// Read the `thinking` capability from an Ollama `/api/show` response.
+/// `None` when the response carries no `capabilities` list.
+pub fn parse_ollama_thinking_capability(show: &Value) -> Option<bool> {
+    let caps = show.get("capabilities")?.as_array()?;
+    Some(caps.iter().any(|c| c.as_str().is_some_and(|c| c.eq_ignore_ascii_case("thinking"))))
+}
+
 /// Extract an explicit `num_ctx <N>` setting from Ollama `/api/show`'s
 /// `parameters` block. Returns `None` if no explicit `num_ctx` is configured.
 pub fn parse_ollama_num_ctx(parameters: &str) -> Option<u32> {
@@ -652,6 +690,44 @@ mod tests {
         let params = "temperature 0.7\nnum_ctx 32768\nstop \"<|im_end|>\"";
         assert_eq!(parse_ollama_num_ctx(params), Some(32_768));
         assert_eq!(parse_ollama_num_ctx("temperature 0.7"), None);
+    }
+
+    #[test]
+    fn parses_ollama_thinking_capability() {
+        let show = serde_json::json!({"capabilities": ["completion", "vision", "tools", "thinking"]});
+        assert_eq!(parse_ollama_thinking_capability(&show), Some(true));
+        let show = serde_json::json!({"capabilities": ["completion", "tools"]});
+        assert_eq!(parse_ollama_thinking_capability(&show), Some(false));
+        let show = serde_json::json!({"parameters": "num_ctx 4096"});
+        assert_eq!(parse_ollama_thinking_capability(&show), None);
+    }
+
+    #[tokio::test]
+    async fn probe_ollama_thinking_reads_show_capabilities() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/show"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "parameters": "num_ctx 131072",
+                "capabilities": ["completion", "tools", "thinking"]
+            })))
+            .mount(&server)
+            .await;
+        let base = format!("{}/v1", server.uri());
+        assert_eq!(probe_ollama_thinking(&base, "qwen4-code:latest", None).await, Some(true));
+    }
+
+    #[tokio::test]
+    async fn probe_ollama_thinking_is_none_without_capabilities_or_server() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/show"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        let base = format!("{}/v1", server.uri());
+        assert_eq!(probe_ollama_thinking(&base, "m", None).await, None);
+        assert_eq!(probe_ollama_thinking(&base, "", None).await, None);
     }
 
     #[tokio::test]

@@ -356,6 +356,12 @@ pub async fn chat_completion(ctx: &ChatContext<'_>) -> Option<Value> {
             attempt,
             call_started.elapsed().as_millis() as u64,
         );
+        // Learn before any retry decision below, so a cut-off response from a
+        // thinking model with an unfamiliar name already gets a retry that
+        // really disables thinking.
+        if value.pointer("/choices/0/message").is_some_and(message_has_reasoning) {
+            learn_model_thinks(ctx.model_name);
+        }
 
         // If the model was cut off mid-thinking (finish_reason=length),
         // retry once with thinking disabled so it gets a real response out.
@@ -423,6 +429,7 @@ pub async fn chat_completion(ctx: &ChatContext<'_>) -> Option<Value> {
             // `content` for the model side regardless.
             let blocks = extract_think_blocks(msg);
             if !blocks.is_empty() {
+                learn_model_thinks(ctx.model_name);
                 if let Some(obj) = msg.as_object_mut() {
                     obj.insert(
                         "_itsy_thinking_blocks".into(),
@@ -643,6 +650,9 @@ pub async fn chat_completion_streaming(
     // and promote final answers stuck in reasoning_content on non-tool turns.
     if let Some(msg) = value.pointer_mut("/choices/0/message") {
         extract_xml_tool_calls(msg);
+        if message_has_reasoning(msg) {
+            learn_model_thinks(ctx.model_name);
+        }
         if ctx.tools.is_empty() && recover_reasoning_answer(msg) {
             if let Some(promoted) = msg.get("content").and_then(|v| v.as_str()) {
                 on_event(StreamEvent::Content(promoted.to_string()));
@@ -895,6 +905,28 @@ pub fn output_is_degenerating(text: &str) -> bool {
         }
     }
     false
+}
+
+/// Remember that `model_name` emits hidden reasoning, the first time a
+/// response proves it, so later requests get reasoning controls (budget,
+/// streaming guard, a "disable thinking" retry that actually disables it)
+/// even when the server reports no capabilities and the name is unfamiliar.
+fn message_has_reasoning(msg: &Value) -> bool {
+    ["reasoning_content", "reasoning"]
+        .iter()
+        .any(|k| msg.get(*k).and_then(|v| v.as_str()).is_some_and(|r| !r.trim().is_empty()))
+}
+
+fn learn_model_thinks(model_name: &str) {
+    if crate::model::thinking_budget::name_suggests_reasoning(model_name) {
+        return;
+    }
+    if crate::settings::record_detected_thinking(model_name, true) {
+        crate::runtime::logger::debug(
+            "model",
+            &format!("{model_name}: reasoning seen in a response; treating it as a thinking model"),
+        );
+    }
 }
 
 /// Compute the destructive client-side SSE reasoning abort ceiling (in bytes).
@@ -2149,6 +2181,14 @@ pub fn build_system_prompt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn message_has_reasoning_reads_both_field_spellings() {
+        assert!(message_has_reasoning(&json!({"content": "", "reasoning": "let me think"})));
+        assert!(message_has_reasoning(&json!({"reasoning_content": "hmm"})));
+        assert!(!message_has_reasoning(&json!({"content": "hi", "reasoning": "  "})));
+        assert!(!message_has_reasoning(&json!({"content": "hi"})));
+    }
 
     // ── strip_think_tags ────────────────────────────────────────────────────
 
