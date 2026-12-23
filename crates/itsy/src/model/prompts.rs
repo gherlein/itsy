@@ -199,6 +199,12 @@ pub fn build_split_system_prompt(
     if !proj_inst.is_empty() {
         system.push_str(&proj_inst);
     }
+    // Index of listed skills (standard `SKILL.md`: name + description). The
+    // set is fixed for the session, so this stays in the KV-stable prefix.
+    let skill_index = skills.format_index();
+    if !skill_index.is_empty() {
+        system.push_str(&skill_index);
+    }
     let verify = project_verification_guidance(cwd);
     if !verify.is_empty() {
         system.push_str(&verify);

@@ -119,6 +119,17 @@ If you explicitly opt in via `[telemetry].enabled = true` in `config.toml` or `-
 - **Recorded (numeric and closed-enum metrics only):** token counts (`prompt_tokens`, `cached_tokens`, `completion_tokens`), server prefill/decode timings (`prefill_ms`, `decode_ms`) and wall duration, allowlisted built-in tool names (plugin/MCP tools collapse to `"external"`), closed outcome buckets (`ok`, `tool_error`, `exit_non_zero`, `timeout`, `blocked`), harness guard signal enums, and an ephemeral per-process salted repeat hash for duplicate-call detection.
 - **Never recorded:** prompts, model replies, thinking text, code snippets, file contents, file paths, working directory names or hashes, usernames, hostnames, model names/URLs/endpoints, API keys, or tool/command arguments.
 
+## Skills
+
+Skills are markdown files in `~/.config/itsy/skills/` or a project's `.itsy/skills/`, `.agents/skills/` or `.claude/skills/`, either as `<name>.md` or as `<name>/SKILL.md`. The frontmatter `trigger` decides how the model gets them:
+
+| `trigger` | Behaviour |
+| --- | --- |
+| `listed` | Name, description and path are listed in the system prompt; the model reads the file when a task matches. The default for a standard `SKILL.md` that has a `description` and no `trigger`. |
+| `auto` | Full text injected into every turn. |
+| `match` | Full text injected when one of `keywords` appears in the request. |
+| `manual` | Only via `/skill use <name>`. The default for a skill with neither a `trigger` nor a `description`. |
+
 ## Storage layout
 
 | Data | Location |
