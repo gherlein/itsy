@@ -3,12 +3,15 @@
 //! Skills are markdown files with optional YAML frontmatter. They live in:
 //!   - `.itsy/skills/`                   (project-level)
 //!   - `~/.config/itsy/skills/`          (user-level / global)
+//!   - `.agents/skills/`, `.claude/skills/` (project-level, Agent Skills layout)
 //!
 //! Skill format (markdown with YAML frontmatter):
 //! ```text
 //! ---
 //! name: code-review
-//! trigger: manual          # "manual" (via /skill), "auto" (always injected), "match" (keyword match)
+//! trigger: manual          # "manual" (via /skill), "auto" (always injected), "match" (keyword match),
+//!                          # "listed" (indexed in the system prompt; the default for a standard
+//!                          # SKILL.md with a description and no trigger)
 //! keywords: [review, pr, quality]
 //! ---
 //! When reviewing code, follow these guidelines:
@@ -41,6 +44,11 @@ pub enum Trigger {
     Auto,
     /// Injected when one of `keywords` matches the user message.
     Match,
+    /// Listed by name and description in the system prompt; the model reads
+    /// the file when a task calls for it (progressive disclosure, as in the
+    /// Agent Skills `SKILL.md` convention). The default for a skill with a
+    /// `description` and no `trigger`.
+    Listed,
 }
 
 impl Trigger {
@@ -48,6 +56,7 @@ impl Trigger {
         match s.trim().to_lowercase().as_str() {
             "auto" => Trigger::Auto,
             "match" => Trigger::Match,
+            "listed" => Trigger::Listed,
             _ => Trigger::Manual,
         }
     }
@@ -57,6 +66,7 @@ impl Trigger {
             Trigger::Manual => "manual",
             Trigger::Auto => "auto",
             Trigger::Match => "match",
+            Trigger::Listed => "listed",
         }
     }
 }
@@ -95,6 +105,11 @@ static FRONTMATTER_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?s)^---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n(.*)|$)").expect("valid regex literal")
 });
 static META_LINE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^(\w+):\s*(.+)$").expect("valid regex literal"));
+
+/// Most skills listed in the system-prompt index.
+pub const SKILL_INDEX_MAX: usize = 40;
+/// Longest description kept per index line (bytes).
+pub const SKILL_INDEX_DESC_MAX: usize = 300;
 
 const IGNORED_SKILL_FILES: &[&str] = &["readme.md", "changelog.md", "license.md", "contributing.md"];
 
@@ -298,6 +313,37 @@ impl SkillManager {
         true
     }
 
+    /// Index of `Listed` skills for the static system prompt: one line per
+    /// skill with its description and file path, so the model can read the
+    /// full skill when a task calls for it. Sorted by name (stable across
+    /// turns for KV-cache reuse); capped at [`SKILL_INDEX_MAX`] entries.
+    pub fn format_index(&self) -> String {
+        let mut listed: Vec<&Skill> = self
+            .skills
+            .iter()
+            .filter(|s| s.trigger == Trigger::Listed && !s.description.trim().is_empty())
+            .collect();
+        if listed.is_empty() {
+            return String::new();
+        }
+        listed.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut out = String::from(
+            "\n\nSkills: when a task matches a skill below, read that skill's file before starting and follow it.\n",
+        );
+        for s in listed.iter().take(SKILL_INDEX_MAX) {
+            let desc: String = s.description.split_whitespace().collect::<Vec<_>>().join(" ");
+            let desc = crate::security::truncate_utf8(&desc, SKILL_INDEX_DESC_MAX);
+            out.push_str(&format!("- {}: {} ({})\n", s.name, desc, s.path.display()));
+        }
+        if listed.len() > SKILL_INDEX_MAX {
+            out.push_str(&format!(
+                "- ... {} more (run `/skill list`)\n",
+                listed.len() - SKILL_INDEX_MAX
+            ));
+        }
+        out
+    }
+
     /// Format a list of skills as a "Active skills:" prompt section.
     pub fn format_for_prompt(&self, skills: &[Skill]) -> String {
         if skills.is_empty() {
@@ -325,6 +371,7 @@ fn parse_skill(content: &str, filename: &str, path: &Path) -> Option<Skill> {
 
         let mut name = stem.clone();
         let mut trigger = Trigger::Manual;
+        let mut trigger_set = false;
         let mut keywords: Vec<String> = Vec::new();
         let mut description = String::new();
 
@@ -335,7 +382,10 @@ fn parse_skill(content: &str, filename: &str, path: &Path) -> Option<Skill> {
                 let value = m.get(2).unwrap().as_str().trim();
                 match key {
                     "name" => name = value.to_string(),
-                    "trigger" => trigger = Trigger::from_str_lenient(value),
+                    "trigger" => {
+                        trigger = Trigger::from_str_lenient(value);
+                        trigger_set = true;
+                    }
                     "description" => description = value.to_string(),
                     "keywords"
                         if value.starts_with('[') && value.ends_with(']') => {
@@ -353,6 +403,12 @@ fn parse_skill(content: &str, filename: &str, path: &Path) -> Option<Skill> {
                     _ => {}
                 }
             }
+        }
+
+        // A standard `SKILL.md` (name + description, no itsy trigger) is
+        // meant to be discovered by its description: list it.
+        if !trigger_set && !description.trim().is_empty() {
+            trigger = Trigger::Listed;
         }
 
         Some(Skill {
@@ -377,6 +433,47 @@ fn parse_skill(content: &str, filename: &str, path: &Path) -> Option<Skill> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn standard_skill_md_without_trigger_is_listed() {
+        let src = "---\nname: build-stamp\ndescription: Use when asked to create the build stamp.\n---\nWrite X.\n";
+        let s = parse_skill(src, "SKILL.md", Path::new("/s/build-stamp/SKILL.md")).unwrap();
+        assert_eq!(s.trigger, Trigger::Listed);
+        // An explicit trigger is kept, even manual.
+        let src = "---\nname: x\ndescription: d\ntrigger: manual\n---\nb\n";
+        assert_eq!(parse_skill(src, "x.md", Path::new("x.md")).unwrap().trigger, Trigger::Manual);
+        // No description: nothing to list by, stays manual.
+        let src = "---\nname: x\n---\nb\n";
+        assert_eq!(parse_skill(src, "x.md", Path::new("x.md")).unwrap().trigger, Trigger::Manual);
+    }
+
+    #[test]
+    fn index_lists_only_listed_skills_sorted_with_paths() {
+        let mk = |name: &str, trigger: Trigger, desc: &str| Skill {
+            name: name.into(),
+            trigger,
+            keywords: vec![],
+            description: desc.into(),
+            content: "body".into(),
+            path: PathBuf::from(format!("/skills/{name}/SKILL.md")),
+        };
+        let sm = SkillManager {
+            project_dir: PathBuf::new(),
+            skills: vec![
+                mk("zeta", Trigger::Listed, "Use for zeta\n  tasks."),
+                mk("alpha", Trigger::Listed, "Use for alpha."),
+                mk("manual-one", Trigger::Manual, "hidden"),
+                mk("auto-one", Trigger::Auto, "injected elsewhere"),
+            ],
+        };
+        let idx = sm.format_index();
+        let a = idx.find("- alpha: Use for alpha. (/skills/alpha/SKILL.md)").expect(&idx);
+        let z = idx.find("- zeta: Use for zeta tasks. (/skills/zeta/SKILL.md)").expect(&idx);
+        assert!(a < z, "sorted by name");
+        assert!(!idx.contains("manual-one") && !idx.contains("auto-one"));
+        assert!(sm.get_auto_skills("anything").iter().all(|s| s.name != "alpha"), "listed is not auto-injected");
+        assert_eq!(SkillManager::default().format_index(), "");
+    }
+
     use super::*;
 
     #[test]
