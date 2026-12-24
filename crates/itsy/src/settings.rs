@@ -62,6 +62,10 @@ pub struct Settings {
     pub request_timeout_ms: u64,
     /// Bash command timeout in seconds (mirrors `config.tools.bash_timeout`).
     pub bash_timeout: u32,
+    /// Whether `write_file` may replace an existing file: `on`, `off`, or
+    /// `auto` (default: on unless the endpoint is llama.cpp), from
+    /// `--set tools.write_overwrite=...`.
+    pub write_overwrite: String,
     /// Persistent shell (was `ITSY_SHELL_PERSIST`).
     pub shell_persist: bool,
     /// Constrain shell cwd to project root (was `ITSY_SHELL_CONTAIN`).
@@ -210,6 +214,7 @@ impl Settings {
             max_tool_calls_per_turn: 250,
             request_timeout_ms: 120_000,
             bash_timeout: 30,
+            write_overwrite: "auto".into(),
             shell_persist: true,
             shell_contain: false,
             tool_routing: "auto".into(),
@@ -363,6 +368,13 @@ impl Settings {
                 self.request_timeout_ms = parse_u64(value)?;
             }
             "tools.bash_timeout" | "bash_timeout" => self.bash_timeout = parse_u32(value)?,
+            "tools.write_overwrite" | "write_overwrite" => {
+                let v = value.trim().to_ascii_lowercase();
+                match v.as_str() {
+                    "auto" | "on" | "off" => self.write_overwrite = v,
+                    _ => return Err(format!("{key}: expected auto, on or off, got {value:?}")),
+                }
+            }
             "tools.shell_persist" | "shell_persist" => self.shell_persist = parse_bool(value)?,
             "tools.shell_contain" | "shell_contain" => self.shell_contain = parse_bool(value)?,
             "tools.tool_routing" | "tool_routing" => self.tool_routing = value.to_string(),
@@ -632,6 +644,30 @@ pub fn record_server_temperature(model_name: &str, temperature: f64) {
 pub fn server_temperature(model_name: &str) -> Option<f64> {
     let key = normalize_model_key(model_name);
     get().detected_server_temperature.get(&key).copied()
+}
+
+/// Whether `write_file` may replace an existing file (see
+/// [`Settings::write_overwrite`]). `auto` refuses only on llama.cpp, whose
+/// tool-call JSON parser is why itsy builds files in small pieces there.
+pub fn write_file_overwrites() -> bool {
+    let s = get();
+    match s.write_overwrite.as_str() {
+        "on" => true,
+        "off" => false,
+        _ => !targets_llama_cpp(&s.provider, &s.base_url),
+    }
+}
+
+/// True when `provider`/`base_url` name a llama.cpp server.
+pub fn targets_llama_cpp(provider: &str, base_url: &str) -> bool {
+    let provider = provider.trim().to_ascii_lowercase();
+    if provider == "llamacpp" || provider == "llama.cpp" {
+        return true;
+    }
+    if !provider.is_empty() && provider != "custom" {
+        return false;
+    }
+    crate::providers_detect::preset_for_url(base_url).is_some_and(|p| p.id == "llamacpp")
 }
 
 /// Install the merged settings. Call exactly once at startup, before any
@@ -946,4 +982,20 @@ mod tests {
         assert_eq!(s.temperature, None);
         assert_eq!(s.seed, None);
     }
+    #[test]
+    fn write_overwrite_setting_and_llama_cpp_detection() {
+        let mut s = Settings::defaults();
+        assert_eq!(s.write_overwrite, "auto");
+        s.apply_set_override("tools.write_overwrite", "ON").unwrap();
+        assert_eq!(s.write_overwrite, "on");
+        assert!(s.apply_set_override("tools.write_overwrite", "sometimes").is_err());
+
+        assert!(targets_llama_cpp("llamacpp", "http://gpu-box:9000/v1"));
+        assert!(targets_llama_cpp("custom", "http://localhost:8080/v1"));
+        assert!(targets_llama_cpp("", "http://llama-server.lan/v1"));
+        assert!(!targets_llama_cpp("custom", "http://helios.herlein.me:11434/v1"));
+        assert!(!targets_llama_cpp("ollama", "http://localhost:8080/v1"), "explicit provider wins");
+        assert!(!targets_llama_cpp("openai", "https://api.openai.com/v1"));
+    }
+
 }

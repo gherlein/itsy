@@ -2206,11 +2206,28 @@ pub fn build_system_prompt(
     };
     let cwd = std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
 
+    let (edit_rule, write_rule) = if crate::settings::write_file_overwrites() {
+        (
+            "Use read_and_patch for small edits; when most of a file changes, rewrite it whole with write_file.",
+            "write_file content is limited to ~8KB per call. For a larger file, write the first part, then add the rest with append_file.",
+        )
+    } else {
+        (
+            "Use read_and_patch for edits (not full rewrites).",
+            "CRITICAL — large file rule: write_file calls are limited to 60 lines / ~8KB.\n\
+             llama.cpp's JSON parser crashes on larger tool calls. For any file over 60 lines:\n\
+             (1) write_file with just the skeleton (imports + empty stubs), then\n\
+             (2) use multiple read_and_patch or append_file calls to fill in each function/section.\n\
+             Never put more than 60 lines in a single write_file content field.",
+        )
+    };
     let mut prompt = format!(
         include_str!("assets/prompts/system.txt"),
         cwd = cwd,
         os = os,
         os_hint = os_hint,
+        edit_rule = edit_rule,
+        write_rule = write_rule,
     );
 
     // Keep the base system prompt KV-cache invariant across `task_type` so

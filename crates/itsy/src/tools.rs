@@ -101,6 +101,15 @@ pub static COMPOUND_TOOLS: Lazy<Vec<Value>> = Lazy::new(|| vec![
         json!({"type":"object","properties":{"command":{"type":"string","description":"Command to run e.g. \"python game.py\" or \"node server.js\""},"timeout":{"type":"integer","description":"Timeout in seconds. Default: 30"}},"required":["command"]})),
 ]);
 
+/// `write_file` as described when it may replace existing files (see
+/// [`crate::settings::write_file_overwrites`]). The only enforced limit is
+/// the content size, so that is all the description states.
+pub fn overwriting_write_file_tool() -> Value {
+    func_tool("write_file",
+        "Write a whole file: creates it, or replaces an existing file's entire content. Use it for new files and when most of a file changes; use read_and_patch for small targeted edits. LIMIT: 8KB of content per call; for a larger file, write the first part and append_file the rest.",
+        json!({"type":"object","properties":{"path":{"type":"string","description":"File path"},"content":{"type":"string","description":"The complete file content (at most 8KB)"}},"required":["path","content"]}))
+}
+
 fn func_tool(name: &str, description: &str, params: Value) -> Value {
     json!({
         "type": "function",
@@ -121,6 +130,13 @@ pub struct ToolDeps {
 /// Mirror of `getAllTools` — routing-aware selection of tool schemas.
 pub fn get_all_tools(config: &Config, stage2_category: Option<&str>, deps: &ToolDeps) -> Vec<Value> {
     let mut all_tools: Vec<Value> = TOOLS.clone();
+    if crate::settings::write_file_overwrites() {
+        for t in all_tools.iter_mut() {
+            if t.pointer("/function/name").and_then(|v| v.as_str()) == Some("write_file") {
+                *t = overwriting_write_file_tool();
+            }
+        }
+    }
     all_tools.extend(COMPOUND_TOOLS.iter().cloned());
     all_tools.extend(deps.plugin_tools.iter().cloned());
     all_tools.extend(deps.mcp_tools.iter().cloned());

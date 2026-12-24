@@ -35,6 +35,9 @@ web_browse = false
 shell_persist = true
 shell_contain = false
 rtk = true
+# write_file may replace an existing file everywhere except llama.cpp, whose
+# tool-call parser is why itsy builds files there in small pieces. Override with
+# `--set tools.write_overwrite=on|off|auto` (default: auto).
 
 [tui]
 show_token_usage = true

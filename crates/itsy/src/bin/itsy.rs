@@ -3961,6 +3961,7 @@ async fn main() -> Result<()> {
     itsy::settings::update(|s| {
         s.detected_window = config.context.detected_window;
         s.provider = config.model.provider.clone();
+        s.base_url = config.model.base_url.clone();
     });
 
     // Ask Ollama about the model (`/api/show`): whether it thinks, so a
