@@ -1229,6 +1229,23 @@ mod tests {
     }
 
     #[test]
+    fn requirements_check_fires_for_multi_line_implementation_prompts() {
+        // A multi-line request whose verb and target sit on different lines,
+        // with a `where` further down. It used to classify as `search`, which
+        // silently skipped the check in every such run.
+        let prompt = "This folder is a library crate. Implement it in\n./src/lib.rs using only std.\n\n\
+                      - Report the byte offset where the input is invalid.\n\
+                      Run the tests before finishing.";
+        let task_type = crate::governor::classify_task(prompt);
+        let mut st = TurnState::new(prompt.into(), task_type, None, 250);
+        st.had_mutating_call = true;
+        assert!(
+            st.take_requirements_check(task_type, true, true).is_some(),
+            "check must fire for an implementation task (classified {task_type})"
+        );
+    }
+
+    #[test]
     fn requirements_check_skips_respond_and_exhausted_turns() {
         let mut st = TurnState::new("hi".into(), "coding", None, 3);
         st.had_mutating_call = true;
