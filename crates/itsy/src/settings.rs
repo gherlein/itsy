@@ -90,6 +90,10 @@ pub struct Settings {
     /// `capabilities` at startup and learned from responses that carry
     /// reasoning content. Never persisted.
     pub detected_thinking: HashMap<String, bool>,
+    /// Temperature the server applies by default, keyed like
+    /// [`Self::detected_thinking`]. Filled from Ollama `/api/show`
+    /// `parameters` at startup. Never persisted.
+    pub detected_server_temperature: HashMap<String, f64>,
 
     // ── context ──────────────────────────────────────────────────
     /// Detected context window (auto-detected from /props, fallback to configured).
@@ -104,6 +108,8 @@ pub struct Settings {
     pub bootstrap: bool,
     pub bootstrap_max_chars: usize,
     pub temp_adapt: bool,
+    /// `[features].server_sampling`; see `FeaturesConfig::server_sampling`.
+    pub server_sampling: bool,
     pub clarifier: bool,
     pub error_diagnosis: bool,
     pub validate_edits: bool,
@@ -215,6 +221,7 @@ impl Settings {
             seed: None,
             model_thinks: None,
             detected_thinking: HashMap::new(),
+            detected_server_temperature: HashMap::new(),
 
             // ── context ──────────────────────────────────────────────
             detected_window: 0,
@@ -226,6 +233,7 @@ impl Settings {
             bootstrap: true,
             bootstrap_max_chars: 4000,
             temp_adapt: true,
+            server_sampling: true,
             clarifier: false,
             error_diagnosis: false,
             validate_edits: false,
@@ -303,6 +311,7 @@ impl Settings {
         s.write_guard = cfg.features.write_guard;
         s.bootstrap = cfg.features.bootstrap;
         s.temp_adapt = cfg.features.temp_adapt;
+        s.server_sampling = cfg.features.server_sampling;
         s.thinking_budget = cfg.features.thinking_budget;
         s.clarifier = cfg.features.clarifier;
         s.error_diagnosis = cfg.features.error_diagnosis;
@@ -416,6 +425,7 @@ impl Settings {
             "features.bootstrap" | "bootstrap" => self.bootstrap = parse_bool(value)?,
             "features.bootstrap_max_chars" => self.bootstrap_max_chars = parse_usize(value)?,
             "features.temp_adapt" => self.temp_adapt = parse_bool(value)?,
+            "features.server_sampling" | "server_sampling" => self.server_sampling = parse_bool(value)?,
             "features.clarifier" => self.clarifier = parse_bool(value)?,
             "features.error_diagnosis" => self.error_diagnosis = parse_bool(value)?,
             "features.validate_edits" => self.validate_edits = parse_bool(value)?,
@@ -530,6 +540,7 @@ impl Settings {
         cfg.features.bootstrap = self.bootstrap;
         cfg.features.bootstrap_max_chars = self.bootstrap_max_chars;
         cfg.features.temp_adapt = self.temp_adapt;
+        cfg.features.server_sampling = self.server_sampling;
         cfg.features.thinking_budget = self.thinking_budget;
         cfg.features.clarifier = self.clarifier;
         cfg.features.error_diagnosis = self.error_diagnosis;
@@ -605,6 +616,22 @@ pub fn record_detected_thinking(model_name: &str, thinks: bool) -> bool {
     }
     guard.detected_thinking.insert(key, thinks);
     true
+}
+
+/// Record the server's default temperature for `model_name` (first value
+/// wins, as for [`record_detected_thinking`]).
+pub fn record_server_temperature(model_name: &str, temperature: f64) {
+    let key = normalize_model_key(model_name);
+    if key.is_empty() || !temperature.is_finite() {
+        return;
+    }
+    slot().write().detected_server_temperature.entry(key).or_insert(temperature);
+}
+
+/// The server's default temperature for `model_name`, when one was detected.
+pub fn server_temperature(model_name: &str) -> Option<f64> {
+    let key = normalize_model_key(model_name);
+    get().detected_server_temperature.get(&key).copied()
 }
 
 /// Install the merged settings. Call exactly once at startup, before any

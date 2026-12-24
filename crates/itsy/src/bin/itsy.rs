@@ -3963,26 +3963,38 @@ async fn main() -> Result<()> {
         s.provider = config.model.provider.clone();
     });
 
-    // Ask Ollama whether the model thinks (`/api/show` capabilities), so a
+    // Ask Ollama about the model (`/api/show`): whether it thinks, so a
     // thinking model whose name the family pattern does not know still gets
-    // reasoning controls and a working "disable thinking" retry. Independent
-    // of the context probe above, which is skipped when the window is pinned.
+    // reasoning controls and a working "disable thinking" retry; and the
+    // Modelfile's default temperature, so a thinking model can run at its
+    // own sampling (`[features].server_sampling`). Independent of the context
+    // probe above, which is skipped when the window is pinned. An explicit
+    // `--set model.thinks` still beats the detected capability.
     let targets_ollama = itsy::providers_detect::is_ollama_url(&config.model.base_url)
         || config.model.provider.eq_ignore_ascii_case("ollama");
-    if targets_ollama && itsy::settings::get().model_thinks.is_none() && !needs_tui_setup {
+    if targets_ollama && !needs_tui_setup {
         let base = config.model.base_url.clone();
         let model = config.model.name.clone();
         let key = config.model.api_key.clone();
         let probe = async move {
-            if let Some(thinks) =
-                itsy::providers_detect::probe_ollama_thinking(&base, &model, key.as_deref()).await
-            {
+            let Some(info) =
+                itsy::providers_detect::probe_ollama_show(&base, &model, key.as_deref()).await
+            else {
+                return;
+            };
+            if let Some(thinks) = info.thinking {
                 itsy::settings::record_detected_thinking(&model, thinks);
-                itsy::runtime::logger::debug(
-                    "model",
-                    &format!("ollama /api/show: {model} thinking capability = {thinks}"),
-                );
             }
+            if let Some(t) = info.temperature {
+                itsy::settings::record_server_temperature(&model, t);
+            }
+            itsy::runtime::logger::debug(
+                "model",
+                &format!(
+                    "ollama /api/show: {model} thinking = {:?}, default temperature = {:?}",
+                    info.thinking, info.temperature
+                ),
+            );
         };
         if wants_fullscreen {
             tokio::spawn(probe);
