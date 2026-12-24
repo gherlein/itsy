@@ -150,13 +150,8 @@ pub async fn chat_completion(ctx: &ChatContext<'_>) -> Option<Value> {
     // mid-thinking and returns empty content.
     let explicit_cap = crate::settings::get().max_output_tokens;
     let is_reasoning = crate::model::thinking_budget::is_reasoning_model(ctx.model_name);
-    let max_tokens = if explicit_cap > 0 {
-        explicit_cap
-    } else if ctx.force_disable_thinking {
-        4096
-    } else {
-        tokens.saturating_add(4096).max(if is_reasoning { 6144 } else { 4096 })
-    };
+    let window = crate::settings::get().detected_window;
+    let max_tokens = default_max_tokens(explicit_cap, tokens, is_reasoning, ctx.force_disable_thinking, window);
 
     let url = format!("{}/chat/completions", ctx.base_url);
 
@@ -195,7 +190,7 @@ pub async fn chat_completion(ctx: &ChatContext<'_>) -> Option<Value> {
     // Non-SSE JSON responses are still parsed transparently.
     let use_sse_stream = tokens > 0 && is_reasoning;
     let reasoning_char_cap = if use_sse_stream && !ctx.force_disable_thinking {
-        compute_reasoning_char_cap(tokens, max_tokens)
+        compute_reasoning_char_cap(tokens, max_tokens, window)
     } else {
         0
     };
@@ -521,13 +516,8 @@ pub async fn chat_completion_streaming(
     let tokens = crate::model::thinking_budget::thinking_budget(task, last_user_len);
     let explicit_cap = crate::settings::get().max_output_tokens;
     let is_reasoning = crate::model::thinking_budget::is_reasoning_model(ctx.model_name);
-    let max_tokens = if explicit_cap > 0 {
-        explicit_cap
-    } else if ctx.force_disable_thinking {
-        4096
-    } else {
-        tokens.saturating_add(4096).max(if is_reasoning { 6144 } else { 4096 })
-    };
+    let window = crate::settings::get().detected_window;
+    let max_tokens = default_max_tokens(explicit_cap, tokens, is_reasoning, ctx.force_disable_thinking, window);
 
     let mut body = json!({
         "model": ctx.model_name,
@@ -550,7 +540,7 @@ pub async fn chat_completion_streaming(
     );
 
     let reasoning_char_cap = if tokens > 0 && !ctx.force_disable_thinking && is_reasoning {
-        compute_reasoning_char_cap(tokens, max_tokens)
+        compute_reasoning_char_cap(tokens, max_tokens, window)
     } else {
         0
     };
@@ -938,10 +928,46 @@ fn learn_model_thinks(model_name: &str) {
 /// `max_tokens * 3`) so genuine 1000–1500 token planning turns finish cleanly
 /// without burning 40+ seconds on true runaways, while [`reasoning_is_looping`]
 /// catches contiguous degeneration spirals as early as 2,000 bytes (~500 tokens).
-fn compute_reasoning_char_cap(tokens: u32, max_tokens: u32) -> usize {
-    let generous = (tokens as usize).saturating_mul(6).max(6_400);
+fn compute_reasoning_char_cap(tokens: u32, max_tokens: u32, context_window: u32) -> usize {
+    // The heuristic budget (256..1024 tokens) is advisory: Ollama's `/v1`
+    // cannot enforce it, so this cap is the real limit. Floored at a fixed
+    // 6400 chars (~1600 tokens) it cut off a large share of ordinary
+    // planning calls on big-context local models, whose first design step
+    // routinely thinks 2000-3500 tokens. Scale the floor with the context
+    // window (~1/32 of it, in tokens, at ~4 chars per token) so a model
+    // with room to think gets to; small windows keep the old floor.
+    let window_floor = (context_window as usize) / 8;
+    let generous = (tokens as usize).saturating_mul(6).max(6_400).max(window_floor);
     let max_safe = (max_tokens as usize).saturating_mul(3).max(6_400);
     generous.min(max_safe)
+}
+
+/// `max_tokens` for a request when `limits.max_output_tokens` is not set.
+///
+/// Thinking models need room for the reasoning on top of the reply: the
+/// thinking budget plus 4096, and at least 6144. With a large context
+/// window, raise that floor to 1/16 of the window (at most 16384) so the
+/// window-scaled reasoning cap in [`compute_reasoning_char_cap`] still
+/// leaves the reply room to write a file.
+fn default_max_tokens(
+    explicit_cap: u32,
+    thinking_tokens: u32,
+    is_reasoning: bool,
+    force_disable_thinking: bool,
+    context_window: u32,
+) -> u32 {
+    if explicit_cap > 0 {
+        return explicit_cap;
+    }
+    if force_disable_thinking {
+        return 4096;
+    }
+    let floor = if is_reasoning {
+        (context_window / 16).clamp(6144, 16_384)
+    } else {
+        4096
+    };
+    thinking_tokens.saturating_add(4096).max(floor)
 }
 
 /// Count non-overlapping occurrences of `needle` inside `haystack`.
@@ -3019,11 +3045,38 @@ mod tests {
     fn compute_reasoning_char_cap_gives_generous_headroom_below_max_tokens() {
         // Soft budgets (auto 512 or configured 1024) allow genuine 1000–1500
         // token reasoning turns while still cutting off true runaways promptly.
-        assert_eq!(compute_reasoning_char_cap(512, 4608), 6_400);
-        assert_eq!(compute_reasoning_char_cap(1024, 5120), 6_400);
+        assert_eq!(compute_reasoning_char_cap(512, 4608, 0), 6_400);
+        assert_eq!(compute_reasoning_char_cap(1024, 5120, 0), 6_400);
         // Larger soft budgets scale cleanly while staying below max_tokens*3.
-        assert_eq!(compute_reasoning_char_cap(2048, 6144), 12_288);
-        assert_eq!(compute_reasoning_char_cap(8000, 12_096), 36_288);
+        assert_eq!(compute_reasoning_char_cap(2048, 6144, 0), 12_288);
+        assert_eq!(compute_reasoning_char_cap(8000, 12_096, 0), 36_288);
+        // Small windows keep the old floor.
+        assert_eq!(compute_reasoning_char_cap(512, 6144, 32_768), 6_400);
+    }
+
+    #[test]
+    fn reasoning_cap_scales_with_a_large_context_window() {
+        // A 131072-token window with the smallest heuristic budget: the cap
+        // must allow ~4096 thinking tokens, not ~1600, and still leave the
+        // reply room inside max_tokens.
+        let window = 131_072;
+        let max_tokens = default_max_tokens(0, 512, true, false, window);
+        assert_eq!(max_tokens, 8192);
+        let cap = compute_reasoning_char_cap(512, max_tokens, window);
+        assert_eq!(cap, 16_384, "~4096 tokens at 4 chars/token");
+        assert!(cap / 4 < max_tokens as usize, "reply keeps room after thinking");
+        // The cap never exceeds 3/4 of max_tokens, whatever the window.
+        assert_eq!(compute_reasoning_char_cap(512, 6144, 1_048_576), 18_432);
+    }
+
+    #[test]
+    fn default_max_tokens_respects_overrides_and_small_windows() {
+        assert_eq!(default_max_tokens(2000, 512, true, false, 131_072), 2000, "explicit cap wins");
+        assert_eq!(default_max_tokens(0, 512, true, true, 131_072), 4096, "thinking disabled");
+        assert_eq!(default_max_tokens(0, 512, false, false, 131_072), 4608, "plain model unchanged");
+        assert_eq!(default_max_tokens(0, 512, true, false, 32_768), 6144, "small window unchanged");
+        assert_eq!(default_max_tokens(0, 512, true, false, 0), 6144, "unknown window unchanged");
+        assert_eq!(default_max_tokens(0, 512, true, false, 1_048_576), 16_384, "floor is capped");
     }
 
     #[test]
