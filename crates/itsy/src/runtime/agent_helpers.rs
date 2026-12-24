@@ -7,6 +7,7 @@ pub fn recency_tool_hint(tool_name: &str) -> &'static str {
     match tool_name {
         "patch" => "Try `read_and_patch` instead — it reads the current file first then patches atomically, avoiding stale-content mismatches.",
         "bash" => "Double-check that commands and paths exist. Use `which <cmd>` or `ls <path>` to probe before running complex commands.",
+        "write_file" if crate::settings::write_file_overwrites() => "Check the path and keep `write_file` content under 8KB: write the first chunk, then `append_file` the rest. Use `read_and_patch` for small edits.",
         "write_file" => "`write_file` only creates NEW files. If the path already exists, use `read_and_patch` to edit it. If your content is too large, split it: `write_file` for the first chunk, then `append_file` for subsequent sections.",
         "read_file" => "Verify the path exists with `bash` before reading.",
         _ => "Try a different approach, a different tool, or verify your assumptions with a simpler command first.",

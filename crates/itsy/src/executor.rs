@@ -437,7 +437,7 @@ async fn exec_write_file(args: &Value, cwd: &Path, ctx: &ExecCtx<'_>) -> Value {
         .as_deref()
         == Some("");
     let existing_before = if safe.full_path.exists() {
-        if !created_this_session {
+        if !created_this_session && !crate::settings::write_file_overwrites() {
             return json!({
                 "error": format!(
                     "write_file rejected: '{path}' already exists. \
@@ -476,7 +476,7 @@ async fn exec_write_file(args: &Value, cwd: &Path, ctx: &ExecCtx<'_>) -> Value {
     let lines = content.split('\n').count();
     if existing_before.is_some() {
         json!({
-            "result": format!("Overwrote {path} ({lines} lines; prefer read_and_patch for targeted edits)"),
+            "result": format!("Overwrote {path} ({lines} lines)"),
             "action": "Edited",
             "path": path,
             "lines": lines
@@ -2491,19 +2491,45 @@ mod tests {
         assert!(r["error"].as_str().unwrap().contains("too large"));
     }
 
-    #[tokio::test]
-    async fn write_file_rejects_existing_file() {
-        let dir = min_ctx_dir();
-        mk_ctx!(dir, cfg, flags, mem, rt, fs, sm);
-        let ctx = ExecCtx { config: &cfg, flags: &flags, memory: mem, mcp_bridge: None, mcp_client: None, fullscreen: None, read_tracker: &rt, file_state: &fs, snapshot_manager: &sm };
-        let f = dir.path().join("exists.txt");
-        std::fs::write(&f, "old").unwrap();
-        let args = json!({"path": f.to_str().unwrap(), "content": "new"});
-        let r = exec_write_file(&args, dir.path(), &ctx).await;
-        assert!(r["error"].as_str().unwrap().contains("already exists"),
-            "write_file must refuse to clobber existing files; got {:?}", r);
-        assert_eq!(std::fs::read_to_string(&f).unwrap(), "old",
-            "clobber refused, original content must be intact");
+    #[test]
+    fn write_file_overwrite_follows_setting_and_provider() {
+        let _lock = crate::paths::env_lock();
+        let prev = crate::settings::snapshot();
+        let rt_tokio = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let run = |mode: &str, provider: &str, url: &str| -> (Value, String) {
+            crate::settings::update(|s| {
+                s.write_overwrite = mode.into();
+                s.provider = provider.into();
+                s.base_url = url.into();
+            });
+            let dir = min_ctx_dir();
+            mk_ctx!(dir, cfg, flags, mem, rt, fs, sm);
+            let ctx = ExecCtx { config: &cfg, flags: &flags, memory: mem, mcp_bridge: None, mcp_client: None, fullscreen: None, read_tracker: &rt, file_state: &fs, snapshot_manager: &sm };
+            let f = dir.path().join("exists.txt");
+            std::fs::write(&f, "old").unwrap();
+            let args = json!({"path": f.to_str().unwrap(), "content": "new"});
+            let r = rt_tokio.block_on(exec_write_file(&args, dir.path(), &ctx));
+            (r, std::fs::read_to_string(&f).unwrap())
+        };
+
+        // llama.cpp (auto) and `off` keep the create-only behaviour.
+        for (mode, provider, url) in [("auto", "llamacpp", "http://localhost:8080/v1"),
+                                      ("auto", "custom", "http://localhost:8080/v1"),
+                                      ("off", "ollama", "http://helios:11434/v1")] {
+            let (r, content) = run(mode, provider, url);
+            assert!(r["error"].as_str().is_some_and(|e| e.contains("already exists")),
+                "{mode}/{provider}: must refuse to clobber; got {r:?}");
+            assert_eq!(content, "old", "{mode}/{provider}: original must be intact");
+        }
+        // Other providers (auto) and `on` replace the file.
+        for (mode, provider, url) in [("auto", "custom", "http://helios:11434/v1"),
+                                      ("auto", "openai", "https://api.openai.com/v1"),
+                                      ("on", "llamacpp", "http://localhost:8080/v1")] {
+            let (r, content) = run(mode, provider, url);
+            assert_eq!(r["action"], "Edited", "{mode}/{provider}: must overwrite; got {r:?}");
+            assert_eq!(content, "new");
+        }
+        crate::settings::init(prev);
     }
 
     #[tokio::test]
