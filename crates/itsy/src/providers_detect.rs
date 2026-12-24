@@ -555,18 +555,24 @@ async fn probe_ollama_show_num_ctx(
     parse_ollama_num_ctx(params)
 }
 
-/// Ask Ollama whether `model_name` emits hidden reasoning ("thinks").
-///
-/// Ollama's `/api/show` lists a model's `capabilities` (`"completion"`,
-/// `"tools"`, `"thinking"`, ...). Returns `Some(true|false)` when the server
-/// reports capabilities, `None` when it does not (older Ollama, not Ollama,
-/// unreachable). Independent of context-window probing, so it still runs when
-/// the window is pinned with `--set detected_window=...`.
-pub async fn probe_ollama_thinking(
+/// What Ollama's `/api/show` says about a model that matters for requests.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct OllamaShowInfo {
+    /// `Some` when the server lists `capabilities`; whether `thinking` is one.
+    pub thinking: Option<bool>,
+    /// The Modelfile's default `temperature`, when it sets one.
+    pub temperature: Option<f64>,
+}
+
+/// Ask Ollama about `model_name` via `/api/show`: its thinking capability
+/// and its default sampling temperature. `None` when the server cannot be
+/// asked (not Ollama, unreachable). Independent of context-window probing,
+/// so it still runs when the window is pinned with `--set detected_window=...`.
+pub async fn probe_ollama_show(
     base_url: &str,
     model_name: &str,
     api_key: Option<&str>,
-) -> Option<bool> {
+) -> Option<OllamaShowInfo> {
     if model_name.trim().is_empty() {
         return None;
     }
@@ -583,7 +589,38 @@ pub async fn probe_ollama_thinking(
         return None;
     }
     let data: Value = resp.json().await.ok()?;
-    parse_ollama_thinking_capability(&data)
+    Some(OllamaShowInfo {
+        thinking: parse_ollama_thinking_capability(&data),
+        temperature: data
+            .get("parameters")
+            .and_then(|p| p.as_str())
+            .and_then(parse_ollama_temperature),
+    })
+}
+
+/// Ask Ollama whether `model_name` emits hidden reasoning ("thinks").
+/// `Some(true|false)` when the server reports capabilities, `None` when it
+/// does not (older Ollama, not Ollama, unreachable).
+pub async fn probe_ollama_thinking(
+    base_url: &str,
+    model_name: &str,
+    api_key: Option<&str>,
+) -> Option<bool> {
+    probe_ollama_show(base_url, model_name, api_key).await?.thinking
+}
+
+/// Extract an explicit `temperature <T>` from Ollama `/api/show`'s
+/// `parameters` block. `None` when the Modelfile sets no temperature.
+pub fn parse_ollama_temperature(parameters: &str) -> Option<f64> {
+    parameters.lines().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        match (parts.next(), parts.next()) {
+            (Some(k), Some(v)) if k.eq_ignore_ascii_case("temperature") => {
+                v.parse::<f64>().ok().filter(|t| t.is_finite() && *t >= 0.0)
+            }
+            _ => None,
+        }
+    })
 }
 
 /// Read the `thinking` capability from an Ollama `/api/show` response.
@@ -690,6 +727,30 @@ mod tests {
         let params = "temperature 0.7\nnum_ctx 32768\nstop \"<|im_end|>\"";
         assert_eq!(parse_ollama_num_ctx(params), Some(32_768));
         assert_eq!(parse_ollama_num_ctx("temperature 0.7"), None);
+    }
+
+    #[test]
+    fn parse_ollama_temperature_reads_modelfile_parameter() {
+        let params = "num_ctx                        131072\ntemperature                    1\ntop_k                          20\n";
+        assert_eq!(parse_ollama_temperature(params), Some(1.0));
+        assert_eq!(parse_ollama_temperature("temperature 0.6"), Some(0.6));
+        assert_eq!(parse_ollama_temperature("num_ctx 8192\ntop_p 0.9"), None);
+        assert_eq!(parse_ollama_temperature("temperature nan"), None);
+    }
+
+    #[tokio::test]
+    async fn probe_ollama_show_reads_thinking_and_temperature() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/show"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "capabilities": ["completion", "tools", "thinking"],
+                "parameters": "num_ctx 131072\ntemperature 1\ntop_p 0.95"
+            })))
+            .mount(&server)
+            .await;
+        let info = probe_ollama_show(&format!("{}/v1", server.uri()), "qwen-x", None).await.unwrap();
+        assert_eq!(info, OllamaShowInfo { thinking: Some(true), temperature: Some(1.0) });
     }
 
     #[test]

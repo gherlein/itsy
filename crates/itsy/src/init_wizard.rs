@@ -518,6 +518,7 @@ pub fn run() -> Result<ConfigFile> {
         bootstrap: safeguards_all,
         bootstrap_max_chars: 4000,
         temp_adapt: safeguards_all,
+        server_sampling: true,
         thinking_budget,
         clarifier,
         error_diagnosis,

@@ -131,6 +131,12 @@ pub struct FeaturesConfig {
     /// Adapt sampling temperature based on recent repair history.
     #[serde(default = "default_true")]
     pub temp_adapt: bool,
+    /// Leave sampling to the server for a thinking model whose server sets
+    /// its own temperature (an Ollama Modelfile `temperature`): send no
+    /// temperature, so the vendor's thinking-mode sampling applies. An
+    /// explicit `[model].temperature` still wins.
+    #[serde(default = "default_true")]
+    pub server_sampling: bool,
     /// Hard cap for reasoning-model thinking tokens per turn. `0` means
     /// "use the per-task heuristic".
     #[serde(default)]
@@ -174,6 +180,7 @@ impl Default for FeaturesConfig {
             bootstrap: true,
             bootstrap_max_chars: 4000,
             temp_adapt: true,
+            server_sampling: true,
             thinking_budget: 0,
             clarifier: false,
             error_diagnosis: false,

@@ -105,22 +105,8 @@ pub async fn chat_completion(ctx: &ChatContext<'_>) -> Option<Value> {
     messages.extend(processed);
     let messages = consolidate_system_messages(messages);
 
-    // Temperature precedence: explicit stuck-loop recovery override > user/CLI
-    // `--set temperature=` override > adaptive/default temperature (0.1).
-    let (cfg_temp, cfg_seed) = {
-        let s = crate::settings::get();
-        (s.temperature, s.seed)
-    };
-    let temperature = if let Some(t) = ctx.temperature_override {
-        t
-    } else if let Some(t) = cfg_temp {
-        t
-    } else if ctx.temp_adapt {
-        let task = ctx.current_task_type.unwrap_or("coding");
-        crate::model::adaptive_temp::adaptive_temperature(task, 0)
-    } else {
-        0.1
-    };
+    let cfg_seed = crate::settings::get().seed;
+    let temperature = request_temperature_for(ctx);
 
     // Provider-gated reasoning fields (Anthropic `thinking`, OpenAI
     // `reasoning_effort`, Qwen / llama.cpp `chat_template_kwargs`).
@@ -490,20 +476,8 @@ pub async fn chat_completion_streaming(
     messages.extend(processed);
     let messages = consolidate_system_messages(messages);
 
-    let (cfg_temp, cfg_seed) = {
-        let s = crate::settings::get();
-        (s.temperature, s.seed)
-    };
-    let temperature = if let Some(t) = ctx.temperature_override {
-        t
-    } else if let Some(t) = cfg_temp {
-        t
-    } else if ctx.temp_adapt {
-        let task = ctx.current_task_type.unwrap_or("coding");
-        crate::model::adaptive_temp::adaptive_temperature(task, 0)
-    } else {
-        0.1
-    };
+    let cfg_seed = crate::settings::get().seed;
+    let temperature = request_temperature_for(ctx);
     let task = ctx.current_task_type.unwrap_or("coding");
     let last_user_len = ctx
         .conversation
@@ -2059,12 +2033,55 @@ pub fn consolidate_system_messages(messages: Vec<Value>) -> Vec<Value> {
 /// OpenAI cloud reasoning-model requirements (`o1`, `o3`, `o4`, `gpt-5` reject
 /// `max_tokens` and custom `temperature` with HTTP 400). Local servers and
 /// other providers receive standard `max_tokens` + `temperature`.
+/// Temperature for a request from `ctx`; `None` sends no temperature field.
+fn request_temperature_for(ctx: &ChatContext<'_>) -> Option<f64> {
+    let (configured, defer) = {
+        let s = crate::settings::get();
+        (s.temperature, s.server_sampling)
+    };
+    let server_default = if defer && configured.is_none()
+        && crate::model::thinking_budget::is_reasoning_model(ctx.model_name)
+    {
+        crate::settings::server_temperature(ctx.model_name)
+    } else {
+        None
+    };
+    let adaptive = if ctx.temp_adapt {
+        crate::model::adaptive_temp::adaptive_temperature(ctx.current_task_type.unwrap_or("coding"), 0)
+    } else {
+        0.1
+    };
+    request_temperature(ctx.temperature_override, configured, adaptive, server_default)
+}
+
+/// Temperature precedence for a request.
+///
+/// With `server_default` (a thinking model whose server sets its own
+/// temperature, `[features].server_sampling` on, and no configured
+/// temperature), send none, so the vendor's thinking-mode sampling applies.
+/// Low, near-greedy temperatures make thinking models repeat themselves.
+/// A stuck-loop recovery override is still sent when it is hotter than the
+/// server's default, since its purpose is to raise randomness.
+///
+/// Otherwise: recovery override > `--set temperature=` > adaptive.
+fn request_temperature(
+    recovery: Option<f64>,
+    configured: Option<f64>,
+    adaptive: f64,
+    server_default: Option<f64>,
+) -> Option<f64> {
+    match server_default {
+        Some(server) => recovery.filter(|r| *r > server),
+        None => Some(recovery.or(configured).unwrap_or(adaptive)),
+    }
+}
+
 fn apply_token_and_temp_fields(
     body: &mut Value,
     base_url: &str,
     model_name: &str,
     max_tokens: u32,
-    temperature: f64,
+    temperature: Option<f64>,
 ) {
     let url_lower = base_url.to_ascii_lowercase();
     let model_lower = model_name.to_ascii_lowercase();
@@ -2080,7 +2097,9 @@ fn apply_token_and_temp_fields(
     if is_openai_reasoning {
         body["max_completion_tokens"] = json!(max_tokens);
     } else {
-        body["temperature"] = json!(temperature);
+        if let Some(t) = temperature {
+            body["temperature"] = json!(t);
+        }
         body["max_tokens"] = json!(max_tokens);
     }
 }
@@ -2862,13 +2881,13 @@ mod tests {
     #[test]
     fn apply_token_and_temp_fields_uses_max_completion_tokens_for_openai_reasoning() {
         let mut body = json!({});
-        apply_token_and_temp_fields(&mut body, "https://api.openai.com/v1", "o3-mini", 4096, 0.2);
+        apply_token_and_temp_fields(&mut body, "https://api.openai.com/v1", "o3-mini", 4096, Some(0.2));
         assert_eq!(body["max_completion_tokens"], 4096);
         assert!(body.get("max_tokens").is_none());
         assert!(body.get("temperature").is_none());
 
         let mut local_body = json!({});
-        apply_token_and_temp_fields(&mut local_body, "http://localhost:8080/v1", "o3-local", 4096, 0.2);
+        apply_token_and_temp_fields(&mut local_body, "http://localhost:8080/v1", "o3-local", 4096, Some(0.2));
         apply_seed_field(&mut local_body, "http://localhost:8080/v1", "o3-local", Some(42));
         assert_eq!(local_body["max_tokens"], 4096);
         assert_eq!(local_body["temperature"], 0.2);
@@ -2877,6 +2896,57 @@ mod tests {
         let mut cloud_body = json!({});
         apply_seed_field(&mut cloud_body, "https://api.openai.com/v1", "o3-mini", Some(42));
         assert!(cloud_body.get("seed").is_none());
+    }
+
+    #[test]
+    fn request_temperature_defers_to_server_sampling_for_thinking_models() {
+        // Server sets 1.0: send nothing, unless recovery wants hotter.
+        assert_eq!(request_temperature(None, None, 0.1, Some(1.0)), None);
+        assert_eq!(request_temperature(Some(0.6), None, 0.1, Some(1.0)), None);
+        assert_eq!(request_temperature(Some(0.85), None, 0.1, Some(0.6)), Some(0.85));
+        // No server default: the old precedence.
+        assert_eq!(request_temperature(None, None, 0.1, None), Some(0.1));
+        assert_eq!(request_temperature(None, Some(0.7), 0.1, None), Some(0.7));
+        assert_eq!(request_temperature(Some(0.6), Some(0.7), 0.1, None), Some(0.6));
+
+        let mut body = json!({});
+        apply_token_and_temp_fields(&mut body, "http://helios:11434/v1", "qwen4", 8192, None);
+        assert!(body.get("temperature").is_none(), "no temperature field: {body}");
+        assert_eq!(body["max_tokens"], 8192);
+    }
+
+    #[test]
+    fn request_temperature_for_uses_detected_server_temperature() {
+        let _lock = crate::paths::env_lock();
+        let prev = crate::settings::snapshot();
+        let ctx = |model: &'static str| ChatContext {
+            model_name: model,
+            base_url: "http://helios:11434/v1",
+            api_key: None,
+            timeout: Duration::from_secs(1),
+            temp_adapt: true,
+            conversation: &[],
+            tools: Vec::new(),
+            current_task_type: Some("coding"),
+            system_prompt: String::new(),
+            force_disable_thinking: false,
+            temperature_override: None,
+        };
+        crate::settings::record_detected_thinking("zz-thinker", true);
+        crate::settings::record_server_temperature("zz-thinker:latest", 1.0);
+        crate::settings::record_detected_thinking("zz-plain", false);
+        crate::settings::record_server_temperature("zz-plain", 1.0);
+        assert_eq!(request_temperature_for(&ctx("zz-thinker")), None);
+        assert_eq!(request_temperature_for(&ctx("zz-plain")), Some(0.1), "non-thinking model keeps adaptive");
+        assert_eq!(request_temperature_for(&ctx("zz-unprobed-thinker-qwen9")), Some(0.1), "no server default known");
+        crate::settings::update(|s| s.server_sampling = false);
+        assert_eq!(request_temperature_for(&ctx("zz-thinker")), Some(0.1), "setting off");
+        crate::settings::update(|s| {
+            s.server_sampling = true;
+            s.temperature = Some(0.3);
+        });
+        assert_eq!(request_temperature_for(&ctx("zz-thinker")), Some(0.3), "explicit temperature wins");
+        crate::settings::init(prev);
     }
 
     #[test]

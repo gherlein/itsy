@@ -47,6 +47,11 @@ classic = false
 # explicit requirement of the request against real output, not only the tests
 # (default: true; or pass `--set features.completion_check=false`).
 completion_check = true
+# For a thinking model whose Ollama Modelfile sets a `temperature`, send no
+# temperature and use the model's own sampling; a `[model].temperature` still
+# wins (default: true; or pass `--set features.server_sampling=false` to keep
+# itsy's adaptive temperature).
+server_sampling = true
 
 [git]
 auto_commit = false
