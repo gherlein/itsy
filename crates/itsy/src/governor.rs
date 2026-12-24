@@ -630,15 +630,24 @@ pub fn pick_decompose_strategy(content: &str, errors: &[String], file_path: &str
 static NON_NODE_BACKEND: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)\b(python|django|fastapi|flask|go|golang|rust|actix|axum|ruby|rails|php|laravel|java|spring|c#|dotnet|asp\.net|elixir|phoenix)\b").expect("valid regex literal")
 });
-static BACKEND_A: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)\b(api|backend|server|rest|crud|auth|database|endpoint|express|fastify|node|typescript|ts)\b.*\b(create|build|make|implement|set up)\b").expect("valid regex literal"));
-static BACKEND_B: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)\b(create|build|make)\b.*\b(api|backend|server|rest|crud|endpoint)\b").expect("valid regex literal"));
-static BACKEND_C: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)\b(node|typescript|ts|express|fastify)\b.*\b(api|backend|server|rest|crud)\b").expect("valid regex literal"));
-static CODING: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)\b(create|write|build|make|implement|add)\b.*\b(file|function|class|module|component|api|server)\b").expect("valid regex literal"));
+// Patterns that span "verb ... noun" use `(?s)` so `.*` crosses newlines:
+// task prompts are usually multi-line ("Implement it in\n./src/lib.rs ...
+// public API"), and without it the action verb and its object on different
+// lines never match, so the message fell through to whichever single word
+// matched first further down (`where` -> search, `run` -> shell).
+static BACKEND_A: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?is)\b(api|backend|server|rest|crud|auth|database|endpoint|express|fastify|node|typescript|ts)\b.*\b(create|build|make|implement|set up)\b").expect("valid regex literal"));
+static BACKEND_B: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?is)\b(create|build|make)\b.*\b(api|backend|server|rest|crud|endpoint)\b").expect("valid regex literal"));
+static BACKEND_C: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?is)\b(node|typescript|ts|express|fastify)\b.*\b(api|backend|server|rest|crud)\b").expect("valid regex literal"));
+// The object of a coding verb: a code unit, or a source-file path such as
+// `src/lib.rs` or `./main.go`.
+static CODING: Lazy<Regex> = Lazy::new(|| Regex::new(
+    r"(?is)\b(create|write|build|make|implement|add)\b.*(\b(file|function|class|module|component|api|server|program|binary|crate|library|script)\b|\w\.(rs|go|py|ts|tsx|js|jsx|mjs|c|cc|cpp|h|hpp|java|kt|rb|php|swift|cs|zig|sh)\b)",
+).expect("valid regex literal"));
 static EDITING: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)\b(fix|patch|edit|change|update|modify|replace|rename)\b").expect("valid regex literal"));
 static SEARCH: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)\b(find|search|grep|where|which|look for)\b").expect("valid regex literal"));
 static SHELL: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)\b(run|execute|test|install|build|compile|deploy)\b").expect("valid regex literal"));
 static EXPLANATION: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)\b(explain|what|how|why|describe|show me)\b").expect("valid regex literal"));
-static MULTI_STEP: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)\b(and then|then|after that|also|plus|step)\b.*\b(and then|then|also)\b").expect("valid regex literal"));
+static MULTI_STEP: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?is)\b(and then|then|after that|also|plus|step)\b.*\b(and then|then|also)\b").expect("valid regex literal"));
 static DEBUGGING: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)\b(debug|fix|error|bug|crash|broken|failing)\b").expect("valid regex literal"));
 
 pub fn classify_task(user_message: &str) -> &'static str {
@@ -720,6 +729,29 @@ mod tests {
             let r = classify_task(msg);
             assert!(r == "editing" || r == "debugging", "msg={msg} got {r}");
         }
+    }
+
+    #[test]
+    fn multi_line_implementation_requests_are_coding() {
+        // Verb and object on different lines, with incidental words further
+        // down that match the search/shell patterns. These used to fall
+        // through to `search` or `shell`.
+        let cases = [
+            "This folder is a library. Implement it in\n./src/lib.rs. Keep the\npublic API below.\n\nReport the position where parsing fails.",
+            "Write a small program in package main, at the path\n./main.go. Then run it once to confirm the output.",
+            "Implement the binary in\n./src/main.rs. Any other argument, which is not a number, is an error.\nBuild and run it before finishing.",
+            "Add a helper to\nutils/strings.py that trims input; find where it is needed.",
+        ];
+        for msg in cases {
+            assert_eq!(classify_task(msg), "coding", "msg: {msg}");
+        }
+    }
+
+    #[test]
+    fn multi_line_questions_and_commands_keep_their_class() {
+        assert_eq!(classify_task("where is the parser\ndefined?"), "search");
+        assert_eq!(classify_task("run the tests\nand show the output"), "shell");
+        assert_eq!(classify_task("explain how the\nscheduler works"), "explanation");
     }
 
     #[test]
